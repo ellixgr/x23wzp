@@ -91,7 +91,6 @@ def incrementar_view(tipo, video_id):
 def desbloquear_gratis(video_id):
     if 'desbloqueios_gratis' not in session:
         session['desbloqueios_gratis'] = []
-    # Adiciona apenas este ID específico na lista da sessão do usuário
     if video_id not in session['desbloqueios_gratis']:
         session['desbloqueios_gratis'].append(video_id)
         session.modified = True
@@ -143,28 +142,48 @@ def gerar_pix():
         if not video:
             return jsonify({'sucesso': False, 'erro': 'Vídeo VIP não encontrado'}), 404
 
-        valor = float(video.get('preco', 10.00))
+        try:
+            valor = float(video.get('preco', 10.00))
+        except ValueError:
+            valor = 10.00
+
         titulo_video = video.get('titulo', 'Vídeo VIP')
 
         headers = {
             'Authorization': f'Bearer {MP_TOKEN}',
-            'Content-Type': 'application/json'
+            'Content-Type': 'application/json',
+            'X-Idempotency-Key': str(uuid.uuid4())
         }
+        
         payload = {
-            "transaction_amount": valor,
-            "description": f"Acesso VIP: {titulo_video}",
+            "transaction_amount": round(valor, 2),
+            "description": f"Acesso VIP: {titulo_video[:30]}",
             "payment_method_id": "pix",
-            "payer": {"email": f"cliente_{user_token[:8]}@tempmail.com"}
+            "payer": {
+                "email": f"cliente_{user_token[:8]}@tempmail.com",
+                "first_name": "Cliente",
+                "last_name": "VIP",
+                "identification": {
+                    "type": "CPF",
+                    "number": "19119119119"
+                }
+            }
         }
+        
         resp = requests.post("https://api.mercadopago.com/v1/payments", headers=headers, json=payload)
         pagamento = resp.json()
         
         if resp.status_code == 201:
             payment_id = str(pagamento.get('id'))
-            pix_copia_cola_real = pagamento['point_of_interaction']['transaction_data']['qr_code']
+            
+            try:
+                pix_copia_cola_real = pagamento['point_of_interaction']['transaction_data']['qr_code']
+            except (KeyError, TypeError):
+                print(f"ERRO: Resposta do Mercado Pago sem QR Code: {pagamento}")
+                return jsonify({'sucesso': False, 'erro': 'Erro ao obter o QR Code do Pix na API.'}), 500
+
             pix_fake = f"00020126580014br.gov.bcb.pix0136{str(uuid.uuid4())}5204000053039865802BR5925CONTEUDO VIP DIGITAL6009SAO PAULO62070503***6304"
             
-            # Vincula estritamente o payment_id ao video_id exato que está sendo comprado
             pagamentos_collection.insert_one({
                 'payment_id': payment_id,
                 'user_token': user_token,
@@ -176,8 +195,11 @@ def gerar_pix():
             
             return jsonify({'sucesso': True, 'payment_id': payment_id, 'pix_real': pix_copia_cola_real, 'pix_fake': pix_fake})
         else:
-            return jsonify({'sucesso': False, 'erro': 'Falha na API de Pagamento'}), 500
+            print(f"ERRO MERCADO PAGO (Status {resp.status_code}): {resp.text}")
+            return jsonify({'sucesso': False, 'erro': f'Falha no Mercado Pago: {resp.text}'}), 500
+            
     except Exception as e:
+        print(f"EXCEÇÃO CRÍTICA EM GERAR-PIX: {str(e)}")
         return jsonify({'sucesso': False, 'erro': str(e)}), 500
 
 @app.route('/checar-pagamento/<payment_id>', methods=['GET'])
@@ -755,12 +777,10 @@ HTML_SITE = """<!DOCTYPE html>
         }
 
         function handleVideoClick(videoId) {
-            // Dispara anúncio ao clicar em qualquer parte de qualquer vídeo gratuito rodando/pausado
             dispararAnuncioControlado(AD_URL_PLAY);
         }
 
         function handleVideoClickVIP(videoId) {
-            // Dispara anúncio ao clicar em qualquer parte de qualquer vídeo VIP liberado
             dispararAnuncioControlado(AD_URL_PLAY);
         }
 
@@ -808,10 +828,12 @@ HTML_SITE = """<!DOCTYPE html>
             if(data.sucesso) {
                 pixRealGlobal = data.pix_real;
                 paymentIdGlobal = data.payment_id;
-                document.getElementById('pixCopiaCola').value = data.pix_fake;
+                document.getElementById('pixCopiaCola').value = data.pix_real; // AGORA EXIBE O PIX REAL GERADO PELO MP
                 document.getElementById('areaPixGerado').style.display = 'block';
                 
                 intervaloChecagem = setInterval(verificarStatusPagamento, 4000);
+            } else {
+                alert(data.erro || "Erro ao gerar o Pix.");
             }
         }
 
@@ -838,7 +860,6 @@ HTML_SITE = """<!DOCTYPE html>
             .then(data => {
                 if(data.sucesso) {
                     let container = document.getElementById('containerGratis_' + videoId);
-                    // Renderiza APENAS este container do ID correspondente, mantendo os outros trancados
                     container.innerHTML = `<video id="vidGratis_${videoId}" src="${urlVideo}" controls controlslist="nodownload" onplay="handlePlayGratis('${videoId}')" onpause="handlePauseGratis('${videoId}')" onclick="handleVideoClick('${videoId}')" onended="handleEndedGratis('${videoId}')" onloadedmetadata="setupFullscreenListener('${videoId}')"></video>`;
                     mostrarToast("Este vídeo gratuito foi desbloqueado com sucesso!");
                 }
