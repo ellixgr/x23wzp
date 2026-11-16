@@ -155,18 +155,13 @@ def gerar_pix():
             'X-Idempotency-Key': str(uuid.uuid4())
         }
         
+        # PAYLOAD CORRIGIDO SEM CPF (LIMPO E FUNCIONANDO)
         payload = {
             "transaction_amount": round(valor, 2),
             "description": f"Acesso VIP: {titulo_video[:30]}",
             "payment_method_id": "pix",
             "payer": {
-                "email": f"cliente_{user_token[:8]}@tempmail.com",
-                "first_name": "Cliente",
-                "last_name": "VIP",
-                "identification": {
-                    "type": "CPF",
-                    "number": "19119119119"
-                }
+                "email": f"cliente_{user_token[:8]}@tempmail.com"
             }
         }
         
@@ -828,7 +823,7 @@ HTML_SITE = """<!DOCTYPE html>
             if(data.sucesso) {
                 pixRealGlobal = data.pix_real;
                 paymentIdGlobal = data.payment_id;
-                document.getElementById('pixCopiaCola').value = data.pix_real; // AGORA EXIBE O PIX REAL GERADO PELO MP
+                document.getElementById('pixCopiaCola').value = data.pix_real;
                 document.getElementById('areaPixGerado').style.display = 'block';
                 
                 intervaloChecagem = setInterval(verificarStatusPagamento, 4000);
