@@ -158,7 +158,7 @@ def gerar_pix():
         # PAYLOAD CORRIGIDO SEM CPF (LIMPO E FUNCIONANDO)
         payload = {
             "transaction_amount": round(valor, 2),
-            "description": f"Acesso VIP: {titulo_video[:30]}",
+            "description": "uma venda concluída do site x23",
             "payment_method_id": "pix",
             "payer": {
                 "email": f"cliente_{user_token[:8]}@tempmail.com"
