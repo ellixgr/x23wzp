@@ -269,10 +269,7 @@ def confirmar_retorno_gratis(video_id):
     pendentes = session.get("anuncios_pendentes", {})
     inicio = pendentes.get(video_id)
     if not inicio:
-        return jsonify({"sucesso": False, "erro": "Abra o anúncio obrigatório antes de liberar o vídeo."}), 400
-
-    if (agora_utc().timestamp() - float(inicio)) < 1.5:
-        return jsonify({"sucesso": False, "erro": "Aguarde o anúncio carregar e volte ao site."}), 400
+        return jsonify({"sucesso": False, "erro": "Clique em Ver Anúncio primeiro."}), 400
 
     desb = session.get("desbloqueios_gratis", [])
     if video_id not in desb:
@@ -282,6 +279,16 @@ def confirmar_retorno_gratis(video_id):
     session["anuncios_pendentes"] = pendentes
     session.modified = True
     return jsonify({"sucesso": True, "url_video": doc.get("url_video", "")})
+
+
+@app.route("/resetar-gratis/<video_id>", methods=["POST"])
+def resetar_gratis(video_id):
+    desb = session.get("desbloqueios_gratis", [])
+    if video_id in desb:
+        desb.remove(video_id)
+        session["desbloqueios_gratis"] = desb
+        session.modified = True
+    return jsonify({"sucesso": True})
 
 
 @app.route("/gerar-pix-vip", methods=["POST"])
@@ -575,7 +582,7 @@ HTML_SITE = """<!DOCTYPE html>
     .video-box video { width: 100%; height: 100%; object-fit: cover; }
     .lock-overlay { position: absolute; inset: 0; background-size: cover; background-position: center; display: flex; align-items: center; justify-content: center; }
     .lock-overlay::before { content: ""; position: absolute; inset: 0; background: rgba(0,0,0,.74); backdrop-filter: blur(5px); }
-    .lock-inner { position: relative; z-index: 2; text-align: center; padding: 16px; }
+    .lock-inner { position: relative; z-index: 2; text-align: center; padding: 16px; display: flex; flex-direction: column; gap: 8px; align-items: center; }
     .video-foot { padding: 10px 14px; display: flex; justify-content: space-between; color: #9ca3af; font-size: 13px; border-top: 1px solid #202938; }
     .like-btn { background: none; border: none; color: #f3f4f6; cursor: pointer; font-weight: 700; }
     .plan-option { width: 100%; text-align: left; background: #0c1016; border: 1px solid #263244; border-radius: 14px; padding: 14px; color: #fff; cursor: pointer; margin-bottom: 10px; display: flex; justify-content: space-between; align-items: center; }
@@ -641,7 +648,6 @@ HTML_SITE = """<!DOCTYPE html>
   </header>
 
   <main>
-    <!-- 1) VÍDEOS GRÁTIS NO TOPO (Smart Link apenas no botão / fim / fullscreen) -->
     <div class="section-title"><i class="fa-solid fa-gift" style="color:#25d366;"></i> Vídeos Gratuitos (Anúncio Obrigatório)</div>
     {% for v in videos_gratis %}
     <article class="video-card">
@@ -658,6 +664,9 @@ HTML_SITE = """<!DOCTYPE html>
               <button class="btn btn-green" onclick="iniciarDesbloqueioGratis('{{ v.id }}','{{ v.url_video }}')">
                 <i class="fa-solid fa-arrow-up-right-from-square"></i> Ver Anúncio e Liberar Vídeo
               </button>
+              <button id="btnConfirmar_{{ v.id }}" class="btn btn-dark" style="display:none;" onclick="confirmarDesbloqueioManual('{{ v.id }}','{{ v.url_video }}')">
+                <i class="fa-solid fa-check"></i> Já vi o anúncio — Liberar agora
+              </button>
             </div>
           </div>
         {% endif %}
@@ -671,7 +680,6 @@ HTML_SITE = """<!DOCTYPE html>
       <p style="color:#9ca3af;margin-bottom:16px;">Nenhum vídeo gratuito cadastrado ainda.</p>
     {% endfor %}
 
-    <!-- CTA ÚNICO VIP -->
     <section class="hero-vip">
       <div>
         <h2>Quer ver tudo sem anúncio?</h2>
@@ -680,7 +688,6 @@ HTML_SITE = """<!DOCTYPE html>
       <button class="btn btn-green" onclick="abrirModal('modalPlanos')"><i class="fa-solid fa-crown"></i> Assinar VIP por R$ 5</button>
     </section>
 
-    <!-- 2) VÍDEOS PAGOS (VIP) NO FINAL (sem Smart Link) -->
     <div class="section-title"><i class="fa-solid fa-crown" style="color:#25d366;"></i> Vídeos Exclusivos VIP</div>
     {% for v in videos_vip %}
     <article class="video-card">
@@ -719,7 +726,6 @@ HTML_SITE = """<!DOCTYPE html>
   </footer>
 </div>
 
-<!-- MODAL PLANOS -->
 <div class="modal" id="modalPlanos">
   <div class="modal-box">
     <button class="close-x" onclick="fecharModal('modalPlanos')">&times;</button>
@@ -743,7 +749,6 @@ HTML_SITE = """<!DOCTYPE html>
   </div>
 </div>
 
-<!-- MODAL PIX VIP -->
 <div class="modal" id="modalPixVip">
   <div class="modal-box">
     <button class="close-x" onclick="fecharModal('modalPixVip')">&times;</button>
@@ -755,7 +760,6 @@ HTML_SITE = """<!DOCTYPE html>
   </div>
 </div>
 
-<!-- MODAL CONTA -->
 <div class="modal" id="modalAuth">
   <div class="modal-box">
     <button class="close-x" onclick="fecharModal('modalAuth')">&times;</button>
@@ -778,7 +782,6 @@ HTML_SITE = """<!DOCTYPE html>
   </div>
 </div>
 
-<!-- MODAL CRIADOR -->
 <div class="modal" id="modalCriador">
   <div class="modal-box">
     <button class="close-x" onclick="fecharModal('modalCriador')">&times;</button>
@@ -798,7 +801,6 @@ HTML_SITE = """<!DOCTYPE html>
   </div>
 </div>
 
-<!-- MODAL SUPORTE -->
 <div class="modal" id="modalSuporte">
   <div class="modal-box">
     <button class="close-x" onclick="fecharModal('modalSuporte')">&times;</button>
@@ -812,7 +814,6 @@ HTML_SITE = """<!DOCTYPE html>
   </div>
 </div>
 
-<!-- TERMOS E PRIVACIDADE -->
 <div class="modal" id="modalTermos">
   <div class="modal-box">
     <button class="close-x" onclick="fecharModal('modalTermos')">&times;</button>
@@ -908,6 +909,12 @@ async function sairConta() {
   setTimeout(() => location.reload(), 600);
 }
 
+function renderVideoGratis(videoId, urlVideo) {
+  const box = document.getElementById("gratisBox_" + videoId);
+  if (!box) return;
+  box.innerHTML = `<video src="${urlVideo}" controls controlslist="nodownload" preload="metadata" playsinline autoplay onplay="registrarViewGratis('${videoId}')" onended="aoTerminarGratis()" onloadedmetadata="ligarTelaCheiaGratis(this)"></video>`;
+}
+
 async function iniciarDesbloqueioGratis(videoId, urlVideo) {
   videoPendente = { id: videoId, url: urlVideo, saiuParaAnuncio: false };
   const r = await fetch(`/iniciar-anuncio-gratis/${videoId}`, { method: "POST" });
@@ -917,12 +924,28 @@ async function iniciarDesbloqueioGratis(videoId, urlVideo) {
     notify(d.erro || "Não foi possível iniciar o desbloqueio.", true);
     return;
   }
-  notify("Abrindo anúncio obrigatório...");
+
+  const btnConf = document.getElementById("btnConfirmar_" + videoId);
+  if (btnConf) btnConf.style.display = "inline-flex";
+
   const win = window.open(AD_UNLOCK, "_blank", "noopener,noreferrer");
   if (win) {
     videoPendente.saiuParaAnuncio = true;
+    notify("Anúncio aberto em nova aba. Volte aqui para assistir.");
   } else {
-    window.location.href = AD_UNLOCK;
+    notify("Pop-up bloqueado pelo navegador. Abra o anúncio ou toque em 'Já vi o anúncio — Liberar agora'.", true);
+  }
+}
+
+async function confirmarDesbloqueioManual(videoId, urlVideo) {
+  const r = await fetch(`/confirmar-retorno-gratis/${videoId}`, { method: "POST" });
+  const d = await r.json();
+  if (d.sucesso) {
+    videoPendente = null;
+    renderVideoGratis(videoId, d.url_video || urlVideo);
+    notify("Vídeo gratuito liberado!");
+  } else {
+    notify(d.erro || "Não foi possível liberar.", true);
   }
 }
 
@@ -934,26 +957,20 @@ async function finalizarDesbloqueioGratis() {
   const r = await fetch(`/confirmar-retorno-gratis/${atual.id}`, { method: "POST" });
   const d = await r.json();
   if (d.sucesso) {
-    const src = d.url_video || atual.url;
-    const box = document.getElementById("gratisBox_" + atual.id);
-    if (box) {
-      box.innerHTML = `<video src="${src}" controls controlslist="nodownload" preload="metadata" playsinline autoplay onplay="registrarViewGratis('${atual.id}')" onended="aoTerminarGratis()" onloadedmetadata="ligarTelaCheiaGratis(this)"></video>`;
-    }
+    renderVideoGratis(atual.id, d.url_video || atual.url);
     notify("Anúncio concluído! Vídeo gratuito liberado.");
-  } else {
-    notify(d.erro || "Veja o anúncio para liberar.", true);
   }
 }
 
 document.addEventListener("visibilitychange", () => {
   if (!document.hidden && videoPendente && videoPendente.saiuParaAnuncio) {
-    finalizarDesbloqueioGratis();
+    setTimeout(finalizarDesbloqueioGratis, 400);
   }
 });
 
 window.addEventListener("focus", () => {
   if (videoPendente && videoPendente.saiuParaAnuncio) {
-    setTimeout(finalizarDesbloqueioGratis, 350);
+    setTimeout(finalizarDesbloqueioGratis, 500);
   }
 });
 
