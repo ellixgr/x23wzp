@@ -265,7 +265,6 @@ def confirmar_retorno_gratis(video_id):
     if not inicio:
         return jsonify({"sucesso": False, "erro": "Abra o anúncio obrigatório antes de liberar o vídeo."}), 400
 
-    # Exige ao menos 2 segundos de transição para evitar clique acidental sem abertura
     if (agora_utc().timestamp() - float(inicio)) < 1.5:
         return jsonify({"sucesso": False, "erro": "Aguarde o anúncio carregar e volte ao site."}), 400
 
@@ -637,7 +636,6 @@ HTML_SITE = """<!DOCTYPE html>
   </header>
 
   <main>
-    <!-- ADSTERRA 1 (TOPO) -->
     <div class="ad-box">
       <script>
         atOptions = {
@@ -651,7 +649,6 @@ HTML_SITE = """<!DOCTYPE html>
       <script data-cfasync="false" src="https://bicea.org/22/e64f39c609130dc8030efa1e7737a3bd"></script>
     </div>
 
-    <!-- 1) VÍDEOS GRÁTIS NO TOPO -->
     <div class="section-title"><i class="fa-solid fa-gift" style="color:#25d366;"></i> Vídeos Gratuitos (Anúncio Obrigatório)</div>
     {% for v in videos_gratis %}
     <article class="video-card">
@@ -681,13 +678,11 @@ HTML_SITE = """<!DOCTYPE html>
       <p style="color:#9ca3af;margin-bottom:16px;">Nenhum vídeo gratuito cadastrado ainda.</p>
     {% endfor %}
 
-    <!-- ADSTERRA 2 (MEIO) -->
     <div class="ad-box">
       <script async fetchpriority="high" data-cfasync="false" src="https://bicea.org/21/1fd37c2a1d9d1e19537dc1d7d97cdc9b"></script>
       <div id="container-1fd37c2a1d9d1e19537dc1d7d97cdc9b"></div>
     </div>
 
-    <!-- CTA ÚNICO VIP -->
     <section class="hero-vip">
       <div>
         <h2>Quer ver tudo sem anúncio?</h2>
@@ -696,7 +691,6 @@ HTML_SITE = """<!DOCTYPE html>
       <button class="btn btn-green" onclick="abrirModal('modalPlanos')"><i class="fa-solid fa-crown"></i> Assinar VIP por R$ 5</button>
     </section>
 
-    <!-- ADSTERRA 3 -->
     <div class="ad-box">
       <script>
         atOptions = {
@@ -710,7 +704,6 @@ HTML_SITE = """<!DOCTYPE html>
       <script data-cfasync="false" src="https://bicea.org/22/3e1fe799cb19b129dba9470a4e2f2556"></script>
     </div>
 
-    <!-- 2) VÍDEOS PAGOS (VIP) NO FINAL -->
     <div class="section-title"><i class="fa-solid fa-crown" style="color:#25d366;"></i> Vídeos Exclusivos VIP</div>
     {% for v in videos_vip %}
     <article class="video-card">
@@ -740,7 +733,6 @@ HTML_SITE = """<!DOCTYPE html>
       <p style="color:#9ca3af;">Nenhum vídeo VIP cadastrado ainda.</p>
     {% endfor %}
 
-    <!-- ADSTERRA 4 (RODAPÉ) -->
     <div class="ad-box">
       <script data-cfasync="false" src="https://afders.org/1/b97f0402af5fa803ef8d137e4050caf4"></script>
     </div>
@@ -754,7 +746,6 @@ HTML_SITE = """<!DOCTYPE html>
   </footer>
 </div>
 
-<!-- MODAL PLANOS -->
 <div class="modal" id="modalPlanos">
   <div class="modal-box">
     <button class="close-x" onclick="fecharModal('modalPlanos')">&times;</button>
@@ -778,7 +769,6 @@ HTML_SITE = """<!DOCTYPE html>
   </div>
 </div>
 
-<!-- MODAL PIX VIP -->
 <div class="modal" id="modalPixVip">
   <div class="modal-box">
     <button class="close-x" onclick="fecharModal('modalPixVip')">&times;</button>
@@ -790,7 +780,6 @@ HTML_SITE = """<!DOCTYPE html>
   </div>
 </div>
 
-<!-- MODAL CONTA -->
 <div class="modal" id="modalAuth">
   <div class="modal-box">
     <button class="close-x" onclick="fecharModal('modalAuth')">&times;</button>
@@ -813,7 +802,6 @@ HTML_SITE = """<!DOCTYPE html>
   </div>
 </div>
 
-<!-- MODAL CRIADOR -->
 <div class="modal" id="modalCriador">
   <div class="modal-box">
     <button class="close-x" onclick="fecharModal('modalCriador')">&times;</button>
@@ -833,7 +821,6 @@ HTML_SITE = """<!DOCTYPE html>
   </div>
 </div>
 
-<!-- MODAL SUPORTE -->
 <div class="modal" id="modalSuporte">
   <div class="modal-box">
     <button class="close-x" onclick="fecharModal('modalSuporte')">&times;</button>
@@ -847,7 +834,6 @@ HTML_SITE = """<!DOCTYPE html>
   </div>
 </div>
 
-<!-- TERMOS E PRIVACIDADE -->
 <div class="modal" id="modalTermos">
   <div class="modal-box">
     <button class="close-x" onclick="fecharModal('modalTermos')">&times;</button>
@@ -951,7 +937,6 @@ async function iniciarDesbloqueioGratis(videoId, urlVideo) {
   if (win) {
     videoPendente.saiuParaAnuncio = true;
   } else {
-    // Fallback caso o navegador bloqueie nova aba: redireciona na mesma aba
     window.location.href = AD_UNLOCK;
   }
 }
@@ -1094,3 +1079,52 @@ async function enviarSuporte(e) {
 </script>
 </body>
 </html>
+"""
+
+LOGIN_HTML = """<!DOCTYPE html><html lang="pt-BR"><head><meta charset="UTF-8"><title>Admin Login</title></head>
+<body style="background:#0b0d10;color:#fff;display:flex;align-items:center;justify-content:center;height:100vh;font-family:sans-serif;">
+<form method="post" style="background:#131820;padding:30px;border-radius:14px;width:320px;">
+  <h2 style="color:#25d366;margin-bottom:14px;">Admin</h2>
+  {% if erro %}<p style="color:#f87171;margin-bottom:10px;">{{ erro }}</p>{% endif %}
+  <input type="password" name="senha" placeholder="Senha" required style="width:100%;padding:10px;margin-bottom:12px;border-radius:8px;border:1px solid #333;background:#0b0d10;color:#fff;">
+  <button style="width:100%;padding:10px;background:#25d366;border:none;border-radius:8px;font-weight:700;">Entrar</button>
+</form></body></html>"""
+
+DASHBOARD_HTML = """<!DOCTYPE html><html lang="pt-BR"><head><meta charset="UTF-8"><title>Painel Admin</title>
+<style>body{background:#0b0d10;color:#fff;font-family:sans-serif;max-width:1100px;margin:auto;padding:24px;}table{width:100%;border-collapse:collapse;background:#131820;margin-bottom:24px;}th,td{padding:10px;border-bottom:1px solid #252e3d;text-align:left;font-size:14px;}a{color:#25d366;}</style></head>
+<body>
+  <h1>Painel Admin</h1>
+  <p style="margin:12px 0;"><a href="/admin/adicionar">+ Adicionar Vídeo</a> | <a href="/admin/logout" style="color:#f87171;">Sair</a></p>
+  <h2>VIPs Ativos (Validados no Servidor)</h2>
+  <table><tr><th>Usuário</th><th>E-mail</th><th>Plano</th><th>Expira</th><th>Ação</th></tr>
+  {% for u in usuarios_vip %}<tr><td>@{{ u.username }}</td><td>{{ u.email }}</td><td>{{ u.vip_plano }}</td><td>{{ u.exp_fmt }}</td><td><a href="/admin/revogar-vip/{{ u.id }}" style="color:#f87171;">Revogar</a></td></tr>{% endfor %}</table>
+  <h2>Assinaturas Aprovadas</h2>
+  <table><tr><th>ID</th><th>Usuário</th><th>Plano</th><th>Valor</th></tr>
+  {% for a in assinaturas %}<tr><td>{{ a.payment_id }}</td><td>@{{ a.username }}</td><td>{{ a.plano_nome }}</td><td>R$ {{ a.valor }}</td></tr>{% endfor %}</table>
+  <h2>Envios de Criadores</h2>
+  <table><tr><th>Nome</th><th>Título</th><th>Link</th><th>Preço Final</th></tr>
+  {% for e in envios %}<tr><td>{{ e.nome }}</td><td>{{ e.titulo }}</td><td><a href="{{ e.url_video }}" target="_blank">Abrir</a></td><td>R$ {{ e.preco_final }}</td></tr>{% endfor %}</table>
+  <h2>Vídeos VIP</h2>
+  <table><tr><th>Título</th><th>Ação</th></tr>
+  {% for v in videos_vip %}<tr><td>{{ v.titulo }}</td><td><a href="/admin/excluir/vip/{{ v.id }}" style="color:#f87171;">Excluir</a></td></tr>{% endfor %}</table>
+  <h2>Vídeos Grátis</h2>
+  <table><tr><th>Título</th><th>Ação</th></tr>
+  {% for v in videos_gratis %}<tr><td>{{ v.titulo }}</td><td><a href="/admin/excluir/gratis/{{ v.id }}" style="color:#f87171;">Excluir</a></td></tr>{% endfor %}</table>
+</body></html>"""
+
+ADICIONAR_HTML = """<!DOCTYPE html><html lang="pt-BR"><head><meta charset="UTF-8"><title>Adicionar Vídeo</title></head>
+<body style="background:#0b0d10;color:#fff;font-family:sans-serif;display:flex;justify-content:center;padding:40px;">
+<form method="post" style="background:#131820;padding:28px;border-radius:14px;width:420px;">
+  <h2 style="color:#25d366;margin-bottom:14px;">Novo Vídeo</h2>
+  {% if erro %}<p style="color:#f87171;">{{ erro }}</p>{% endif %}
+  <select name="tipo_video" style="width:100%;padding:10px;margin-bottom:10px;"><option value="vip">VIP</option><option value="gratis">Grátis</option></select>
+  <input name="titulo" placeholder="Título" required style="width:100%;padding:10px;margin-bottom:10px;">
+  <input name="url_video" placeholder="URL direta .mp4" required style="width:100%;padding:10px;margin-bottom:10px;">
+  <input name="thumbnail_link" placeholder="URL da capa (opcional)" style="width:100%;padding:10px;margin-bottom:10px;">
+  <input name="duracao" placeholder="Duração (ex: 04:20)" style="width:100%;padding:10px;margin-bottom:10px;">
+  <input name="tamanho" placeholder="Tamanho (ex: 80 MB)" style="width:100%;padding:10px;margin-bottom:10px;">
+  <button style="width:100%;padding:12px;background:#25d366;border:none;border-radius:8px;font-weight:700;">Salvar</button>
+</form></body></html>"""
+
+if __name__ == "__main__":
+    app.run(host="0.0.0.0", port=int(os.getenv("PORT", 10001)))
