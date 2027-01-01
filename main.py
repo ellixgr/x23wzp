@@ -218,7 +218,6 @@ def index():
         videos_gratis=videos_gratis,
         planos=PLANOS_VIP,
         likes_usuario=session.get("likes_usuario", []),
-        desbloqueios_gratis=session.get("desbloqueios_gratis", []),
         ad_gratis_unlock=AD_GRATIS_UNLOCK,
         ad_gratis_ended=AD_GRATIS_ENDED,
         ad_gratis_fullscreen=AD_GRATIS_FULLSCREEN,
@@ -267,28 +266,13 @@ def confirmar_retorno_gratis(video_id):
         return jsonify({"sucesso": False, "erro": "Vídeo gratuito não encontrado."}), 404
 
     pendentes = session.get("anuncios_pendentes", {})
-    inicio = pendentes.get(video_id)
-    if not inicio:
+    if video_id not in pendentes:
         return jsonify({"sucesso": False, "erro": "Clique em Ver Anúncio primeiro."}), 400
 
-    desb = session.get("desbloqueios_gratis", [])
-    if video_id not in desb:
-        desb.append(video_id)
-        session["desbloqueios_gratis"] = desb
     pendentes.pop(video_id, None)
     session["anuncios_pendentes"] = pendentes
     session.modified = True
     return jsonify({"sucesso": True, "url_video": doc.get("url_video", "")})
-
-
-@app.route("/resetar-gratis/<video_id>", methods=["POST"])
-def resetar_gratis(video_id):
-    desb = session.get("desbloqueios_gratis", [])
-    if video_id in desb:
-        desb.remove(video_id)
-        session["desbloqueios_gratis"] = desb
-        session.modified = True
-    return jsonify({"sucesso": True})
 
 
 @app.route("/gerar-pix-vip", methods=["POST"])
@@ -537,6 +521,54 @@ def admin_adicionar():
     return render_template_string(ADICIONAR_HTML, erro=erro)
 
 
+@app.route("/admin/editar/<tipo>/<video_id>", methods=["GET", "POST"])
+@requer_admin
+def admin_editar(tipo, video_id):
+    col = videos_collection if tipo == "vip" else videos_gratis_collection
+    video = col.find_one({"id": video_id}, {"_id": 0})
+    if not video:
+        return redirect(url_for("admin_dashboard"))
+
+    erro = ""
+    if request.method == "POST":
+        novo_tipo = request.form.get("tipo_video", tipo)
+        titulo = (request.form.get("titulo") or "").strip()
+        url_video = (request.form.get("url_video") or "").strip()
+        thumbnail = (request.form.get("thumbnail_link") or "").strip() or CAPA_PADRAO
+        duracao = (request.form.get("duracao") or "").strip()
+        tamanho = (request.form.get("tamanho") or "").strip()
+        try:
+            views = max(0, int(request.form.get("views", video.get("views", 0))))
+            likes = max(0, int(request.form.get("likes", video.get("likes", 0))))
+        except ValueError:
+            views = int(video.get("views", 0))
+            likes = int(video.get("likes", 0))
+
+        if not titulo or not url_video:
+            erro = "Preencha título e URL do vídeo."
+        else:
+            atualizado = {
+                "id": video["id"],
+                "titulo": titulo,
+                "url_video": url_video,
+                "thumbnail": thumbnail,
+                "duracao": duracao,
+                "tamanho": tamanho,
+                "views": views,
+                "likes": likes,
+                "criado_em": video.get("criado_em", agora_utc()),
+            }
+            destino = videos_gratis_collection if novo_tipo == "gratis" else videos_collection
+            if novo_tipo != tipo:
+                col.delete_one({"id": video_id})
+                destino.insert_one(atualizado)
+            else:
+                col.update_one({"id": video_id}, {"$set": atualizado})
+            return redirect(url_for("admin_dashboard"))
+
+    return render_template_string(EDITAR_HTML, video=video, tipo=tipo, erro=erro)
+
+
 @app.route("/admin/excluir/<tipo>/<video_id>")
 @requer_admin
 def admin_excluir(tipo, video_id):
@@ -656,20 +688,13 @@ HTML_SITE = """<!DOCTYPE html>
         <span style="color:#9ca3af;font-size:12px;">{{ v.duracao }}</span>
       </div>
       <div class="video-box" id="gratisBox_{{ v.id }}">
-        {% if v.id in desbloqueios_gratis %}
-          <video src="{{ v.url_video }}" controls controlslist="nodownload" preload="metadata" playsinline onplay="registrarViewGratis('{{ v.id }}')" onended="aoTerminarGratis()" onloadedmetadata="ligarTelaCheiaGratis(this)"></video>
-        {% else %}
-          <div class="lock-overlay" style="background-image:url('{{ v.thumbnail }}')">
-            <div class="lock-inner">
-              <button class="btn btn-green" onclick="iniciarDesbloqueioGratis('{{ v.id }}','{{ v.url_video }}')">
-                <i class="fa-solid fa-arrow-up-right-from-square"></i> Ver Anúncio e Liberar Vídeo
-              </button>
-              <button id="btnConfirmar_{{ v.id }}" class="btn btn-dark" style="display:none;" onclick="confirmarDesbloqueioManual('{{ v.id }}','{{ v.url_video }}')">
-                <i class="fa-solid fa-check"></i> Já vi o anúncio — Liberar agora
-              </button>
-            </div>
+        <div class="lock-overlay" style="background-image:url('{{ v.thumbnail }}')">
+          <div class="lock-inner">
+            <button class="btn btn-green" onclick="iniciarDesbloqueioGratis('{{ v.id }}','{{ v.url_video }}')">
+              <i class="fa-solid fa-arrow-up-right-from-square"></i> Ver Anúncio e Liberar Vídeo
+            </button>
           </div>
-        {% endif %}
+        </div>
       </div>
       <div class="video-foot">
         <span><i class="fa-solid fa-eye"></i> {{ v.views }}</span>
@@ -846,6 +871,7 @@ const AD_FULLSCREEN = "{{ ad_gratis_fullscreen }}";
 
 let timerPix = null;
 let videoPendente = null;
+let fallbackUnlockTimer = null;
 let toastTimer = null;
 
 function notify(msg, isErro = false) {
@@ -913,10 +939,14 @@ function renderVideoGratis(videoId, urlVideo) {
   const box = document.getElementById("gratisBox_" + videoId);
   if (!box) return;
   box.innerHTML = `<video src="${urlVideo}" controls controlslist="nodownload" preload="metadata" playsinline autoplay onplay="registrarViewGratis('${videoId}')" onended="aoTerminarGratis()" onloadedmetadata="ligarTelaCheiaGratis(this)"></video>`;
+  const vid = box.querySelector("video");
+  if (vid) vid.play().catch(() => {});
 }
 
 async function iniciarDesbloqueioGratis(videoId, urlVideo) {
-  videoPendente = { id: videoId, url: urlVideo, saiuParaAnuncio: false };
+  if (fallbackUnlockTimer) clearTimeout(fallbackUnlockTimer);
+  videoPendente = { id: videoId, url: urlVideo, liberando: false };
+
   const r = await fetch(`/iniciar-anuncio-gratis/${videoId}`, { method: "POST" });
   const d = await r.json();
   if (!d.sucesso) {
@@ -925,52 +955,39 @@ async function iniciarDesbloqueioGratis(videoId, urlVideo) {
     return;
   }
 
-  const btnConf = document.getElementById("btnConfirmar_" + videoId);
-  if (btnConf) btnConf.style.display = "inline-flex";
-
-  const win = window.open(AD_UNLOCK, "_blank", "noopener,noreferrer");
-  if (win) {
-    videoPendente.saiuParaAnuncio = true;
-    notify("Anúncio aberto em nova aba. Volte aqui para assistir.");
-  } else {
-    notify("Pop-up bloqueado pelo navegador. Abra o anúncio ou toque em 'Já vi o anúncio — Liberar agora'.", true);
-  }
-}
-
-async function confirmarDesbloqueioManual(videoId, urlVideo) {
-  const r = await fetch(`/confirmar-retorno-gratis/${videoId}`, { method: "POST" });
-  const d = await r.json();
-  if (d.sucesso) {
-    videoPendente = null;
-    renderVideoGratis(videoId, d.url_video || urlVideo);
-    notify("Vídeo gratuito liberado!");
-  } else {
-    notify(d.erro || "Não foi possível liberar.", true);
-  }
+  window.open(AD_UNLOCK, "_blank", "noopener,noreferrer");
+  fallbackUnlockTimer = setTimeout(() => {
+    if (videoPendente && videoPendente.id === videoId) {
+      finalizarDesbloqueioGratis();
+    }
+  }, 2500);
 }
 
 async function finalizarDesbloqueioGratis() {
-  if (!videoPendente) return;
+  if (!videoPendente || videoPendente.liberando) return;
+  videoPendente.liberando = true;
+  if (fallbackUnlockTimer) clearTimeout(fallbackUnlockTimer);
   const atual = videoPendente;
-  videoPendente = null;
 
   const r = await fetch(`/confirmar-retorno-gratis/${atual.id}`, { method: "POST" });
   const d = await r.json();
+  videoPendente = null;
+
   if (d.sucesso) {
     renderVideoGratis(atual.id, d.url_video || atual.url);
-    notify("Anúncio concluído! Vídeo gratuito liberado.");
+    notify("Vídeo gratuito liberado!");
   }
 }
 
 document.addEventListener("visibilitychange", () => {
-  if (!document.hidden && videoPendente && videoPendente.saiuParaAnuncio) {
-    setTimeout(finalizarDesbloqueioGratis, 400);
+  if (!document.hidden && videoPendente) {
+    setTimeout(finalizarDesbloqueioGratis, 350);
   }
 });
 
 window.addEventListener("focus", () => {
-  if (videoPendente && videoPendente.saiuParaAnuncio) {
-    setTimeout(finalizarDesbloqueioGratis, 500);
+  if (videoPendente) {
+    setTimeout(finalizarDesbloqueioGratis, 450);
   }
 });
 
@@ -1094,7 +1111,7 @@ LOGIN_HTML = """<!DOCTYPE html><html lang="pt-BR"><head><meta charset="UTF-8"><t
 </form></body></html>"""
 
 DASHBOARD_HTML = """<!DOCTYPE html><html lang="pt-BR"><head><meta charset="UTF-8"><title>Painel Admin</title>
-<style>body{background:#0b0d10;color:#fff;font-family:sans-serif;max-width:1100px;margin:auto;padding:24px;}table{width:100%;border-collapse:collapse;background:#131820;margin-bottom:24px;}th,td{padding:10px;border-bottom:1px solid #252e3d;text-align:left;font-size:14px;}a{color:#25d366;}</style></head>
+<style>body{background:#0b0d10;color:#fff;font-family:sans-serif;max-width:1100px;margin:auto;padding:24px;}table{width:100%;border-collapse:collapse;background:#131820;margin-bottom:24px;}th,td{padding:10px;border-bottom:1px solid #252e3d;text-align:left;font-size:14px;}a{color:#25d366;margin-right:10px;}</style></head>
 <body>
   <h1>Painel Admin</h1>
   <p style="margin:12px 0;"><a href="/admin/adicionar">+ Adicionar Vídeo</a> | <a href="/admin/logout" style="color:#f87171;">Sair</a></p>
@@ -1108,11 +1125,11 @@ DASHBOARD_HTML = """<!DOCTYPE html><html lang="pt-BR"><head><meta charset="UTF-8
   <table><tr><th>Nome</th><th>Título</th><th>Link</th><th>Preço Final</th></tr>
   {% for e in envios %}<tr><td>{{ e.nome }}</td><td>{{ e.titulo }}</td><td><a href="{{ e.url_video }}" target="_blank">Abrir</a></td><td>R$ {{ e.preco_final }}</td></tr>{% endfor %}</table>
   <h2>Vídeos VIP</h2>
-  <table><tr><th>Título</th><th>Ação</th></tr>
-  {% for v in videos_vip %}<tr><td>{{ v.titulo }}</td><td><a href="/admin/excluir/vip/{{ v.id }}" style="color:#f87171;">Excluir</a></td></tr>{% endfor %}</table>
+  <table><tr><th>Título</th><th>Duração</th><th>Views</th><th>Likes</th><th>Ação</th></tr>
+  {% for v in videos_vip %}<tr><td>{{ v.titulo }}</td><td>{{ v.duracao }}</td><td>{{ v.views }}</td><td>{{ v.likes }}</td><td><a href="/admin/editar/vip/{{ v.id }}">Editar</a><a href="/admin/excluir/vip/{{ v.id }}" style="color:#f87171;">Excluir</a></td></tr>{% endfor %}</table>
   <h2>Vídeos Grátis</h2>
-  <table><tr><th>Título</th><th>Ação</th></tr>
-  {% for v in videos_gratis %}<tr><td>{{ v.titulo }}</td><td><a href="/admin/excluir/gratis/{{ v.id }}" style="color:#f87171;">Excluir</a></td></tr>{% endfor %}</table>
+  <table><tr><th>Título</th><th>Duração</th><th>Views</th><th>Likes</th><th>Ação</th></tr>
+  {% for v in videos_gratis %}<tr><td>{{ v.titulo }}</td><td>{{ v.duracao }}</td><td>{{ v.views }}</td><td>{{ v.likes }}</td><td><a href="/admin/editar/gratis/{{ v.id }}">Editar</a><a href="/admin/excluir/gratis/{{ v.id }}" style="color:#f87171;">Excluir</a></td></tr>{% endfor %}</table>
 </body></html>"""
 
 ADICIONAR_HTML = """<!DOCTYPE html><html lang="pt-BR"><head><meta charset="UTF-8"><title>Adicionar Vídeo</title></head>
@@ -1127,6 +1144,26 @@ ADICIONAR_HTML = """<!DOCTYPE html><html lang="pt-BR"><head><meta charset="UTF-8
   <input name="duracao" placeholder="Duração (ex: 04:20)" style="width:100%;padding:10px;margin-bottom:10px;">
   <input name="tamanho" placeholder="Tamanho (ex: 80 MB)" style="width:100%;padding:10px;margin-bottom:10px;">
   <button style="width:100%;padding:12px;background:#25d366;border:none;border-radius:8px;font-weight:700;">Salvar</button>
+</form></body></html>"""
+
+EDITAR_HTML = """<!DOCTYPE html><html lang="pt-BR"><head><meta charset="UTF-8"><title>Editar Vídeo</title></head>
+<body style="background:#0b0d10;color:#fff;font-family:sans-serif;display:flex;justify-content:center;padding:40px;">
+<form method="post" style="background:#131820;padding:28px;border-radius:14px;width:420px;">
+  <h2 style="color:#25d366;margin-bottom:14px;">Editar Vídeo</h2>
+  {% if erro %}<p style="color:#f87171;">{{ erro }}</p>{% endif %}
+  <select name="tipo_video" style="width:100%;padding:10px;margin-bottom:10px;">
+    <option value="vip" {% if tipo == 'vip' %}selected{% endif %}>VIP</option>
+    <option value="gratis" {% if tipo == 'gratis' %}selected{% endif %}>Grátis</option>
+  </select>
+  <input name="titulo" value="{{ video.titulo }}" placeholder="Título" required style="width:100%;padding:10px;margin-bottom:10px;">
+  <input name="url_video" value="{{ video.url_video }}" placeholder="URL direta .mp4" required style="width:100%;padding:10px;margin-bottom:10px;">
+  <input name="thumbnail_link" value="{{ video.thumbnail }}" placeholder="URL da capa" style="width:100%;padding:10px;margin-bottom:10px;">
+  <input name="duracao" value="{{ video.duracao }}" placeholder="Duração" style="width:100%;padding:10px;margin-bottom:10px;">
+  <input name="tamanho" value="{{ video.tamanho }}" placeholder="Tamanho" style="width:100%;padding:10px;margin-bottom:10px;">
+  <input type="number" name="views" value="{{ video.views or 0 }}" placeholder="Views" style="width:100%;padding:10px;margin-bottom:10px;">
+  <input type="number" name="likes" value="{{ video.likes or 0 }}" placeholder="Likes" style="width:100%;padding:10px;margin-bottom:10px;">
+  <button style="width:100%;padding:12px;background:#25d366;border:none;border-radius:8px;font-weight:700;">Salvar Alterações</button>
+  <p style="margin-top:12px;text-align:center;"><a href="/admin" style="color:#9ca3af;">Voltar ao Painel</a></p>
 </form></body></html>"""
 
 if __name__ == "__main__":
