@@ -1,1207 +1,891 @@
 from flask import Flask, render_template_string, jsonify, request, redirect, url_for, session
 from pymongo import MongoClient
+from werkzeug.security import generate_password_hash, check_password_hash
 from dotenv import load_dotenv
 import os
+import re
 import uuid
 import requests
-from datetime import datetime
-import base64
-import cv2
-import tempfile
+from datetime import datetime, timedelta, timezone
 
 load_dotenv()
+
 app = Flask(__name__)
-app.secret_key = os.getenv('SECRET_KEY', 'sua-chave-secreta-segura')
-ADMIN_SENHA = os.getenv('ADMIN_SENHA', 'admin123')
+app.secret_key = os.getenv("SECRET_KEY", "mude-essa-chave-em-producao")
+app.config.update(
+    SESSION_COOKIE_HTTPONLY=True,
+    SESSION_COOKIE_SAMESITE="Lax",
+    SESSION_COOKIE_SECURE=os.getenv("FLASK_ENV") == "production" or bool(os.getenv("RENDER")),
+    PERMANENT_SESSION_LIFETIME=timedelta(days=30),
+)
 
-client = MongoClient(os.getenv('MONGO_URI'))
-db = client['video_site']
-videos_collection = db['videos']
-videos_gratis_collection = db['videos_gratis']
-envios_collection = db['envios_criadores']
-suporte_collection = db['suporte']
-pagamentos_collection = db['pagamentos']
-MP_TOKEN = os.getenv('MP_TOKEN')
-
+ADMIN_SENHA = os.getenv("ADMIN_SENHA", "admin123")
+MP_TOKEN = os.getenv("MP_TOKEN", "")
+ADSTERRA_NO_18_URL = os.getenv("ADSTERRA_NO_18_URL", "https://rm358.com/4/12359049?var=no18")
 CAPA_PADRAO = "https://files.catbox.moe/uw9r9l.png"
 
-# ==========================================
-# HEADERS DE SEGURANÇA
-# ==========================================
+PLANOS_VIP = {
+    "1h": {"nome": "Passe 1 Hora", "valor": 5.00, "duracao": timedelta(hours=1), "label": "1 hora"},
+    "7d": {"nome": "Semanal", "valor": 10.00, "duracao": timedelta(days=7), "label": "1 semana"},
+    "30d": {"nome": "Mensal", "valor": 35.00, "duracao": timedelta(days=30), "label": "1 mês"},
+    "365d": {"nome": "Anual", "valor": 200.00, "duracao": timedelta(days=365), "label": "1 ano"},
+}
+
+mongo_uri = os.getenv("MONGO_URI")
+client = MongoClient(mongo_uri, serverSelectionTimeoutMS=5000)
+db = client["video_site"]
+
+usuarios_collection = db["usuarios"]
+videos_collection = db["videos"]
+videos_gratis_collection = db["videos_gratis"]
+envios_collection = db["envios_criadores"]
+suporte_collection = db["suporte"]
+assinaturas_collection = db["assinaturas_vip"]
+
+# Garante índices básicos sem quebrar se o banco demorar no boot
+try:
+    usuarios_collection.create_index("email_norm", unique=True)
+    usuarios_collection.create_index("username_norm", unique=True)
+    assinaturas_collection.create_index("payment_id", unique=True)
+except Exception:
+    pass
+
+
+def agora_utc():
+    return datetime.now(timezone.utc)
+
+
+def normalizar_data(dt):
+    if not dt:
+        return None
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=timezone.utc)
+    return dt
+
+
+def usuario_logado():
+    uid = session.get("usuario_id")
+    if not uid:
+        return None
+    user = usuarios_collection.find_one({"id": uid})
+    if not user:
+        return None
+    exp = normalizar_data(user.get("vip_expires_at"))
+    is_vip = bool(exp and exp > agora_utc())
+    user["is_vip"] = is_vip
+    user["vip_expires_at_norm"] = exp
+    return user
+
+
+def validar_username(username):
+    return bool(re.fullmatch(r"[a-zA-Z0-9._-]{3,24}", username or ""))
+
+
+def validar_email(email):
+    return bool(re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", email or ""))
+
+
 @app.after_request
 def adicionar_seguranca(response):
-    response.headers['X-Content-Type-Options'] = 'nosniff'
-    response.headers['X-Frame-Options'] = 'SAMEORIGIN'
-    response.headers['X-XSS-Protection'] = '1; mode=block'
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    response.headers["X-Frame-Options"] = "SAMEORIGIN"
+    response.headers["X-XSS-Protection"] = "1; mode=block"
+    response.headers["Referrer-Policy"] = "strict-origin-when-cross-origin"
     return response
 
-# ==========================================
-# SITE PRINCIPAL (CLIENTES) - ROTA RAIZ
-# ==========================================
-@app.route('/')
-def index():
-    if 'user_token' not in session:
-        session['user_token'] = str(uuid.uuid4())
-    
-    user_token = session['user_token']
-    
-    # Busca estritamente apenas os video_ids que tiveram pagamento APROVADO para este usuário
-    pagos = list(pagamentos_collection.find({'user_token': user_token, 'status': 'aprovado'}, {'video_id': 1, '_id': 0}))
-    videos_pagos_ids = [p['video_id'] for p in pagos]
-    
-    videos = list(videos_collection.find({}, {'_id': 0}))
-    videos_gratis = list(videos_gratis_collection.find({}, {'_id': 0}))
-    
-    likes_usuario = session.get('likes_usuario', [])
-    desbloqueios_gratis = session.get('desbloqueios_gratis', [])
-    
-    return render_template_string(HTML_SITE, 
-                                  videos=videos, 
-                                  videos_gratis=videos_gratis,
-                                  videos_pagos_ids=videos_pagos_ids, 
-                                  likes_usuario=likes_usuario,
-                                  desbloqueios_gratis=desbloqueios_gratis)
 
-@app.route('/curtir-video/<tipo>/<video_id>', methods=['POST'])
-def curtir_video(tipo, video_id):
-    if 'likes_usuario' not in session:
-        session['likes_usuario'] = []
-    
-    if video_id in session['likes_usuario']:
-        return jsonify({'sucesso': False, 'erro': 'Você já curtiu este vídeo!'}), 400
-    
-    collection = videos_collection if tipo == 'vip' else videos_gratis_collection
-    res = collection.update_one({'id': video_id}, {'$inc': {'likes': 1}})
-    
-    if res.modified_count > 0:
-        session['likes_usuario'].append(video_id)
-        session.modified = True
-        vid = collection.find_one({'id': video_id}, {'likes': 1, '_id': 0})
-        return jsonify({'sucesso': True, 'likes': vid.get('likes', 1)})
-    
-    return jsonify({'sucesso': False, 'erro': 'Vídeo não encontrado'}), 404
-
-@app.route('/incrementar-view/<tipo>/<video_id>', methods=['POST'])
-def incrementar_view(tipo, video_id):
-    collection = videos_collection if tipo == 'vip' else videos_gratis_collection
-    collection.update_one({'id': video_id}, {'$inc': {'views': 1}})
-    return jsonify({'sucesso': True})
-
-@app.route('/desbloquear-gratis/<video_id>', methods=['POST'])
-def desbloquear_gratis(video_id):
-    if 'desbloqueios_gratis' not in session:
-        session['desbloqueios_gratis'] = []
-    if video_id not in session['desbloqueios_gratis']:
-        session['desbloqueios_gratis'].append(video_id)
-        session.modified = True
-    return jsonify({'sucesso': True})
-
-@app.route('/enviar-video-criador', methods=['POST'])
-def enviar_video_criador():
-    try:
-        nome = request.form.get('nome', '').strip()
-        gmail = request.form.get('gmail', '').strip()
-        chave_pix = request.form.get('chave_pix', '').strip()
-        titulo = request.form.get('titulo', '').strip()
-        url_video = request.form.get('url_video', '').strip()
-        preco_original = float(request.form.get('preco', '10.00'))
-        
-        preco_final = preco_original + 5.00
-        
-        termo_responsabilidade = request.form.get('termo')
-        if not termo_responsabilidade or not nome or not gmail or not chave_pix or not titulo or not url_video:
-            return jsonify({'sucesso': False, 'erro': 'Preencha todos os campos obrigatórios e aceite os termos!'}), 400
-
-        envios_collection.insert_one({
-            'id': str(uuid.uuid4()),
-            'nome': nome,
-            'gmail': gmail,
-            'chave_pix': chave_pix,
-            'titulo': titulo,
-            'url_video': url_video,
-            'preco_criador': preco_original,
-            'preco_final': preco_final,
-            'status': 'pendente',
-            'criado_em': datetime.utcnow()
-        })
-        return jsonify({'sucesso': True})
-    except Exception as e:
-        return jsonify({'sucesso': False, 'erro': str(e)}), 500
-
-@app.route('/gerar-pix', methods=['POST'])
-def gerar_pix():
-    try:
-        user_token = session.get('user_token', str(uuid.uuid4()))
-        session['user_token'] = user_token
-        
-        video_id = request.form.get('video_id', '')
-        if not video_id:
-            return jsonify({'sucesso': False, 'erro': 'Vídeo não especificado'}), 400
-        
-        video = videos_collection.find_one({'id': video_id})
-        if not video:
-            return jsonify({'sucesso': False, 'erro': 'Vídeo VIP não encontrado'}), 404
-
-        try:
-            valor = float(video.get('preco', 10.00))
-        except ValueError:
-            valor = 10.00
-
-        titulo_video = video.get('titulo', 'Vídeo VIP')
-
-        headers = {
-            'Authorization': f'Bearer {MP_TOKEN}',
-            'Content-Type': 'application/json',
-            'X-Idempotency-Key': str(uuid.uuid4())
-        }
-        
-        # PAYLOAD CORRIGIDO SEM CPF (LIMPO E FUNCIONANDO)
-        payload = {
-            "transaction_amount": round(valor, 2),
-            "description": "uma venda concluída do site x23",
-            "payment_method_id": "pix",
-            "payer": {
-                "email": f"cliente_{user_token[:8]}@tempmail.com"
-            }
-        }
-        
-        resp = requests.post("https://api.mercadopago.com/v1/payments", headers=headers, json=payload)
-        pagamento = resp.json()
-        
-        if resp.status_code == 201:
-            payment_id = str(pagamento.get('id'))
-            
-            try:
-                pix_copia_cola_real = pagamento['point_of_interaction']['transaction_data']['qr_code']
-            except (KeyError, TypeError):
-                print(f"ERRO: Resposta do Mercado Pago sem QR Code: {pagamento}")
-                return jsonify({'sucesso': False, 'erro': 'Erro ao obter o QR Code do Pix na API.'}), 500
-
-            pix_fake = f"00020126580014br.gov.bcb.pix0136{str(uuid.uuid4())}5204000053039865802BR5925CONTEUDO VIP DIGITAL6009SAO PAULO62070503***6304"
-            
-            pagamentos_collection.insert_one({
-                'payment_id': payment_id,
-                'user_token': user_token,
-                'video_id': video_id,
-                'titulo_video': titulo_video,
-                'status': 'pendente',
-                'criado_em': datetime.utcnow()
-            })
-            
-            return jsonify({'sucesso': True, 'payment_id': payment_id, 'pix_real': pix_copia_cola_real, 'pix_fake': pix_fake})
-        else:
-            print(f"ERRO MERCADO PAGO (Status {resp.status_code}): {resp.text}")
-            return jsonify({'sucesso': False, 'erro': f'Falha no Mercado Pago: {resp.text}'}), 500
-            
-    except Exception as e:
-        print(f"EXCEÇÃO CRÍTICA EM GERAR-PIX: {str(e)}")
-        return jsonify({'sucesso': False, 'erro': str(e)}), 500
-
-@app.route('/checar-pagamento/<payment_id>', methods=['GET'])
-def checar_pagamento(payment_id):
-    try:
-        user_token = session.get('user_token')
-        reg = pagamentos_collection.find_one({'payment_id': payment_id, 'user_token': user_token})
-        
-        if not reg:
-            return jsonify({'aprovado': False})
-            
-        if reg.get('status') == 'aprovado':
-            return jsonify({'aprovado': True, 'video_id': reg.get('video_id')})
-            
-        headers = {'Authorization': f'Bearer {MP_TOKEN}'}
-        resp = requests.get(f"https://api.mercadopago.com/v1/payments/{payment_id}", headers=headers)
-        if resp.status_code == 200:
-            dados = resp.json()
-            if dados.get('status') == 'approved':
-                pagamentos_collection.update_one({'payment_id': payment_id}, {'$set': {'status': 'aprovado'}})
-                return jsonify({'aprovado': True, 'video_id': reg.get('video_id')})
-                
-        return jsonify({'aprovado': False})
-    except Exception as e:
-        return jsonify({'aprovado': False, 'erro': str(e)})
-
-@app.route('/enviar-suporte', methods=['POST'])
-def enviar_suporte():
-    try:
-        nome = request.form.get('nome', '').strip()
-        gmail = request.form.get('gmail', '').strip()
-        mensagem = request.form.get('mensagem', '').strip()[:50]
-
-        if not nome or not gmail or not mensagem:
-            return jsonify({'sucesso': False, 'erro': 'Preencha todos os campos!'}), 400
-
-        suporte_collection.insert_one({
-            'id': str(uuid.uuid4()),
-            'nome': nome,
-            'gmail': gmail,
-            'mensagem': mensagem,
-            'criado_em': datetime.utcnow()
-        })
-        return jsonify({'sucesso': True})
-    except Exception as e:
-        return jsonify({'sucesso': False, 'erro': str(e)}), 500
-
-# ==========================================
-# LOGIN E PAINEL DO ADMIN
-# ==========================================
-@app.route('/admin/login', methods=['GET', 'POST'])
-def login():
-    if request.method == 'POST':
-        senha_digitada = request.form.get('senha', '').strip()
-        if ADMIN_SENHA and senha_digitada == ADMIN_SENHA.strip():
-            session['admin_logado'] = True
-            return redirect(url_for('dashboard'))
-        return render_template_string(LOGIN_HTML, erro='Senha incorreta')
-    return render_template_string(LOGIN_HTML, erro='')
-
-@app.route('/admin/logout')
-def logout():
-    session.clear()
-    return redirect(url_for('login'))
-
-def requer_login(p):
-    def verifica(*args, **kwargs):
-        if not session.get('admin_logado'):
-            return redirect(url_for('login'))
-        return p(*args, **kwargs)
-    verifica.__name__ = p.__name__
-    return verifica
-
-@app.route('/admin')
-@requer_login
-def dashboard():
-    videos = list(videos_collection.find().sort('criado_em', -1))
-    videos_gratis = list(videos_gratis_collection.find().sort('criado_em', -1))
-    envios = list(envios_collection.find().sort('criado_em', -1))
-    mensagens = list(suporte_collection.find().sort('criado_em', -1))
-    pagamentos_aprovados = list(pagamentos_collection.find({'status': 'aprovado'}).sort('criado_em', -1))
-    
-    return render_template_string(DASHBOARD_HTML, 
-                                  videos=videos, 
-                                  videos_gratis=videos_gratis, 
-                                  envios=envios, 
-                                  mensagens=mensagens,
-                                  pagamentos_aprovados=pagamentos_aprovados)
-
-@app.route('/admin/adicionar', methods=['GET', 'POST'])
-@requer_login
-def adicionar():
-    if request.method == 'POST':
-        tipo_video = request.form.get('tipo_video', 'vip')
-        titulo = request.form.get('titulo')
-        url_video = request.form.get('url_video')
-        preco = request.form.get('preco', '10.00')
-        duracao = request.form.get('duracao', '').strip()
-        tamanho = request.form.get('tamanho', '').strip()
-        link_thumbnail = request.form.get('thumbnail_link', '').strip()
-        
-        if not titulo or not url_video:
-            return render_template_string(ADICIONAR_HTML, erro='Preencha o título e o link direto do vídeo!')
-        
-        thumbnail = CAPA_PADRAO
-
-        if link_thumbnail:
-            thumbnail = link_thumbnail
-        elif 'thumbnail_file' in request.files:
-            file = request.files['thumbnail_file']
-            if file and file.filename != '':
-                img_bytes = file.read()
-                encoded = base64.b64encode(img_bytes).decode('utf-8')
-                mime_type = file.content_type or 'image/jpeg'
-                thumbnail = f"data:{mime_type};base64,{encoded}"
-        elif thumbnail == CAPA_PADRAO and url_video.startswith('http'):
-            try:
-                headers = {'User-Agent': 'Mozilla/5.0'}
-                r = requests.get(url_video, headers=headers, stream=True, timeout=15)
-                if r.status_code == 200:
-                    with tempfile.NamedTemporaryFile(delete=False, suffix='.mp4') as tmp:
-                        for chunk in r.iter_content(chunk_size=16384):
-                            if chunk:
-                                tmp.write(chunk)
-                        tmp_path = tmp.name
-
-                    cap = cv2.VideoCapture(tmp_path)
-                    success, frame = cap.read()
-                    
-                    if success and frame is not None:
-                        frame_resized = cv2.resize(frame, (640, 360))
-                        _, buffer = cv2.imencode('.jpg', frame_resized, [cv2.IMWRITE_JPEG_QUALITY, 80])
-                        encoded_img = base64.b64encode(buffer).decode('utf-8')
-                        thumbnail = f"data:image/jpeg;base64,{encoded_img}"
-                    
-                    cap.release()
-                    os.unlink(tmp_path)
-            except Exception as e:
-                print("Erro ao extrair capa automática:", e)
-                pass
-
-        if 'video_file' in request.files:
-            v_file = request.files['video_file']
-            if v_file and v_file.filename != '':
-                try:
-                    with tempfile.NamedTemporaryFile(delete=False, suffix='.mp4') as tmp:
-                        tmp.write(v_file.read())
-                        tmp_path = tmp.name
-                    
-                    cap = cv2.VideoCapture(tmp_path)
-                    success, frame = cap.read()
-                    
-                    if success and frame is not None:
-                        _, buffer = cv2.imencode('.jpg', frame)
-                        encoded_img = base64.b64encode(buffer).decode('utf-8')
-                        thumbnail = f"data:image/jpeg;base64,{encoded_img}"
-                    
-                    cap.release()
-                    os.unlink(tmp_path)
-                except Exception:
-                    pass
-
-        novo_video = {
-            'id': str(uuid.uuid4()),
-            'titulo': titulo,
-            'url_video': url_video,
-            'thumbnail': thumbnail,
-            'tamanho': tamanho,
-            'duracao': duracao,
-            'preco': preco,
-            'views': 0,
-            'likes': 0,
-            'ativo': True,
-            'criado_em': datetime.utcnow()
-        }
-
-        if tipo_video == 'gratis':
-            videos_gratis_collection.insert_one(novo_video)
-        else:
-            videos_collection.insert_one(novo_video)
-
-        return redirect(url_for('dashboard'))
-        
-    return render_template_string(ADICIONAR_HTML, erro='')
-
-@app.route('/admin/editar/<tipo>/<video_id>', methods=['GET', 'POST'])
-@requer_login
-def editar_video(tipo, video_id):
-    collection = videos_collection if tipo == 'vip' else videos_gratis_collection
-    video = collection.find_one({'id': video_id})
-    if not video:
-        return redirect(url_for('dashboard'))
-
-    if request.method == 'POST':
-        titulo = request.form.get('titulo')
-        url_video = request.form.get('url_video')
-        preco = request.form.get('preco', '10.00')
-        duracao = request.form.get('duracao', '').strip()
-        tamanho = request.form.get('tamanho', '').strip()
-        views = int(request.form.get('views', 0))
-        likes = int(request.form.get('likes', 0))
-        link_thumbnail = request.form.get('thumbnail_link', '').strip()
-
-        thumbnail = video.get('thumbnail', CAPA_PADRAO)
-        if link_thumbnail:
-            thumbnail = link_thumbnail
-
-        collection.update_one({'id': video_id}, {
-            '$set': {
-                'titulo': titulo,
-                'url_video': url_video,
-                'preco': preco,
-                'duracao': duracao,
-                'tamanho': tamanho,
-                'views': views,
-                'likes': likes,
-                'thumbnail': thumbnail
-            }
-        })
-        return redirect(url_for('dashboard'))
-
-    return render_template_string(EDITAR_HTML, video=video, tipo=tipo)
-
-@app.route('/admin/excluir/<tipo>/<video_id>')
-@requer_login
-def excluir_video(tipo, video_id):
-    collection = videos_collection if tipo == 'vip' else videos_gratis_collection
-    collection.delete_one({'id': video_id})
-    return redirect(url_for('dashboard'))
-
-@app.route('/admin/excluir-suporte/<msg_id>')
-@requer_login
-def excluir_suporte(msg_id):
-    suporte_collection.delete_one({'id': msg_id})
-    return redirect(url_for('dashboard'))
-
-@app.route('/health')
+@app.route("/health")
 def health():
     return "OK", 200
 
+
+@app.route("/idade-18", methods=["POST"])
+def confirmar_idade_18():
+    data = request.get_json(silent=True) or {}
+    aceitou = bool(data.get("maior_18"))
+    if aceitou:
+        session["idade_18_ok"] = True
+        return jsonify({"ok": True})
+    session.pop("idade_18_ok", None)
+    return jsonify({"ok": False, "redirect": ADSTERRA_NO_18_URL})
+
+
+@app.route("/auth/cadastrar", methods=["POST"])
+def cadastrar():
+    email = (request.form.get("email") or "").strip().lower()
+    username = (request.form.get("username") or "").strip()
+    senha = request.form.get("senha") or ""
+
+    if not validar_email(email):
+        return jsonify({"sucesso": False, "erro": "Informe um Gmail/e-mail válido."}), 400
+    if not validar_username(username):
+        return jsonify({"sucesso": False, "erro": "Usuário: 3 a 24 caracteres (letras, números, . _ -)."}), 400
+    if len(senha) < 6:
+        return jsonify({"sucesso": False, "erro": "Crie uma senha de acesso com pelo menos 6 caracteres."}), 400
+
+    username_norm = username.lower()
+    if usuarios_collection.find_one({"$or": [{"email_norm": email}, {"username_norm": username_norm}]}):
+        return jsonify({"sucesso": False, "erro": "E-mail ou nome de usuário já cadastrado. Use Entrar."}), 409
+
+    user_id = str(uuid.uuid4())
+    novo_usuario = {
+        "id": user_id,
+        "email": email,
+        "email_norm": email,
+        "username": username,
+        "username_norm": username_norm,
+        "senha_hash": generate_password_hash(senha),
+        "vip_expires_at": None,
+        "vip_plano": None,
+        "criado_em": agora_utc(),
+    }
+    usuarios_collection.insert_one(novo_usuario)
+    session.permanent = True
+    session["usuario_id"] = user_id
+    return jsonify({"sucesso": True, "username": username})
+
+
+@app.route("/auth/entrar", methods=["POST"])
+def entrar():
+    identificador = (request.form.get("identificador") or "").strip().lower()
+    senha = request.form.get("senha") or ""
+
+    user = usuarios_collection.find_one({
+        "$or": [{"email_norm": identificador}, {"username_norm": identificador}]
+    })
+    if not user or not check_password_hash(user.get("senha_hash", ""), senha):
+        return jsonify({"sucesso": False, "erro": "E-mail/usuário ou senha inválidos."}), 401
+
+    session.permanent = True
+    session["usuario_id"] = user["id"]
+    return jsonify({"sucesso": True, "username": user["username"]})
+
+
+@app.route("/auth/sair", methods=["POST"])
+def sair():
+    session.pop("usuario_id", None)
+    return jsonify({"sucesso": True})
+
+
+@app.route("/")
+def index():
+    user = usuario_logado()
+    videos_vip = list(videos_collection.find({}, {"_id": 0}).sort("criado_em", -1))
+    videos_gratis = list(videos_gratis_collection.find({}, {"_id": 0}).sort("criado_em", -1))
+
+    idade_18_ok = bool(session.get("idade_18_ok"))
+    is_vip = bool(user and user["is_vip"])
+    vip_restante = ""
+    if is_vip and user.get("vip_expires_at_norm"):
+        delta = user["vip_expires_at_norm"] - agora_utc()
+        horas = max(1, int(delta.total_seconds() // 3600))
+        dias = horas // 24
+        vip_restante = f"{dias}d {horas % 24}h" if dias > 0 else f"{horas}h"
+
+    return render_template_string(
+        HTML_SITE,
+        user=user,
+        is_vip=is_vip,
+        vip_restante=vip_restante,
+        idade_18_ok=idade_18_ok,
+        videos_vip=videos_vip,
+        videos_gratis=videos_gratis,
+        planos=PLANOS_VIP,
+        likes_usuario=session.get("likes_usuario", []),
+        desbloqueios_gratis=session.get("desbloqueios_gratis", []),
+        adsterra_no_18_url=ADSTERRA_NO_18_URL,
+    )
+
+
+@app.route("/curtir-video/<tipo>/<video_id>", methods=["POST"])
+def curtir_video(tipo, video_id):
+    likes = session.get("likes_usuario", [])
+    if video_id in likes:
+        return jsonify({"sucesso": False, "erro": "Você já curtiu este vídeo."}), 400
+    col = videos_collection if tipo == "vip" else videos_gratis_collection
+    res = col.update_one({"id": video_id}, {"$inc": {"likes": 1}})
+    if res.modified_count == 0:
+        return jsonify({"sucesso": False, "erro": "Vídeo não encontrado."}), 404
+    likes.append(video_id)
+    session["likes_usuario"] = likes
+    session.modified = True
+    doc = col.find_one({"id": video_id}, {"likes": 1, "_id": 0})
+    return jsonify({"sucesso": True, "likes": doc.get("likes", 1)})
+
+
+@app.route("/incrementar-view/<tipo>/<video_id>", methods=["POST"])
+def incrementar_view(tipo, video_id):
+    col = videos_collection if tipo == "vip" else videos_gratis_collection
+    col.update_one({"id": video_id}, {"$inc": {"views": 1}})
+    return jsonify({"sucesso": True})
+
+
+@app.route("/desbloquear-gratis/<video_id>", methods=["POST"])
+def desbloquear_gratis(video_id):
+    desb = session.get("desbloqueios_gratis", [])
+    if video_id not in desb:
+        desb.append(video_id)
+        session["desbloqueios_gratis"] = desb
+        session.modified = True
+    return jsonify({"sucesso": True})
+
+
+@app.route("/gerar-pix-vip", methods=["POST"])
+def gerar_pix_vip():
+    user = usuario_logado()
+    if not user:
+        return jsonify({"sucesso": False, "erro": "Crie sua conta ou faça login antes de assinar o VIP."}), 401
+
+    plano_id = (request.form.get("plano_id") or "").strip()
+    plano = PLANOS_VIP.get(plano_id)
+    if not plano:
+        return jsonify({"sucesso": False, "erro": "Plano VIP inválido."}), 400
+
+    if not MP_TOKEN:
+        return jsonify({"sucesso": False, "erro": "MP_TOKEN não configurado no servidor."}), 500
+
+    headers = {
+        "Authorization": f"Bearer {MP_TOKEN}",
+        "Content-Type": "application/json",
+        "X-Idempotency-Key": str(uuid.uuid4()),
+    }
+    payload = {
+        "transaction_amount": round(float(plano["valor"]), 2),
+        "description": f"Acesso VIP {plano['nome']} - @{user['username']}",
+        "payment_method_id": "pix",
+        "payer": {"email": user["email"]},
+    }
+
+    try:
+        resp = requests.post("https://api.mercadopago.com/v1/payments", headers=headers, json=payload, timeout=12)
+        dados = resp.json()
+        if resp.status_code != 201:
+            return jsonify({"sucesso": False, "erro": "Falha ao criar Pix no Mercado Pago."}), 502
+
+        payment_id = str(dados.get("id"))
+        pix_code = dados["point_of_interaction"]["transaction_data"]["qr_code"]
+
+        assinaturas_collection.insert_one({
+            "payment_id": payment_id,
+            "usuario_id": user["id"],
+            "username": user["username"],
+            "email": user["email"],
+            "plano_id": plano_id,
+            "plano_nome": plano["nome"],
+            "valor": plano["valor"],
+            "status": "pendente",
+            "aplicado": False,
+            "criado_em": agora_utc(),
+        })
+        return jsonify({
+            "sucesso": True,
+            "payment_id": payment_id,
+            "pix_code": pix_code,
+            "plano_nome": plano["nome"],
+            "valor": f"{plano['valor']:.2f}",
+        })
+    except Exception as e:
+        return jsonify({"sucesso": False, "erro": f"Erro ao gerar Pix: {e}"}), 500
+
+
+@app.route("/checar-pagamento-vip/<payment_id>", methods=["GET"])
+def checar_pagamento_vip(payment_id):
+    user = usuario_logado()
+    if not user:
+        return jsonify({"aprovado": False, "erro": "Sessão expirada."}), 401
+
+    reg = assinaturas_collection.find_one({"payment_id": payment_id, "usuario_id": user["id"]})
+    if not reg:
+        return jsonify({"aprovado": False})
+
+    if reg.get("status") == "aprovado" and reg.get("aplicado"):
+        return jsonify({"aprovado": True})
+
+    if not MP_TOKEN:
+        return jsonify({"aprovado": False})
+
+    try:
+        headers = {"Authorization": f"Bearer {MP_TOKEN}"}
+        resp = requests.get(f"https://api.mercadopago.com/v1/payments/{payment_id}", headers=headers, timeout=12)
+        if resp.status_code != 200:
+            return jsonify({"aprovado": False})
+
+        mp_data = resp.json()
+        if mp_data.get("status") == "approved":
+            plano = PLANOS_VIP.get(reg.get("plano_id"))
+            if not plano:
+                return jsonify({"aprovado": False})
+
+            # Marca aplicado atomicamente para evitar duplo crédito ou manipulação
+            lock = assinaturas_collection.find_one_and_update(
+                {"payment_id": payment_id, "aplicado": False},
+                {"$set": {"status": "aprovado", "aplicado": True, "aprovado_em": agora_utc()}},
+            )
+            if lock:
+                atual = usuarios_collection.find_one({"id": user["id"]})
+                base_dt = normalizar_data(atual.get("vip_expires_at")) if atual else None
+                agora = agora_utc()
+                inicio = base_dt if (base_dt and base_dt > agora) else agora
+                nova_expiracao = inicio + plano["duracao"]
+
+                usuarios_collection.update_one(
+                    {"id": user["id"]},
+                    {"$set": {"vip_expires_at": nova_expiracao, "vip_plano": plano["nome"]}},
+                )
+            return jsonify({"aprovado": True})
+    except Exception:
+        pass
+
+    return jsonify({"aprovado": False})
+
+
+@app.route("/enviar-video-criador", methods=["POST"])
+def enviar_video_criador():
+    nome = (request.form.get("nome") or "").strip()
+    gmail = (request.form.get("gmail") or "").strip().lower()
+    chave_pix = (request.form.get("chave_pix") or "").strip()
+    titulo = (request.form.get("titulo") or "").strip()
+    url_video = (request.form.get("url_video") or "").strip()
+    autorizacao = request.form.get("autorizacao")
+
+    if not autorizacao or not nome or not gmail or not chave_pix or not titulo or not url_video:
+        return jsonify({"sucesso": False, "erro": "Preencha todos os campos e confirme a autoria/autorização."}), 400
+
+    try:
+        preco_criador = max(1.0, float(request.form.get("preco", "10.00")))
+    except ValueError:
+        return jsonify({"sucesso": False, "erro": "Preço inválido."}), 400
+
+    envios_collection.insert_one({
+        "id": str(uuid.uuid4()),
+        "nome": nome,
+        "gmail": gmail,
+        "chave_pix": chave_pix,
+        "titulo": titulo,
+        "url_video": url_video,
+        "preco_criador": preco_criador,
+        "preco_final": preco_criador + 5.0,
+        "status": "pendente",
+        "criado_em": agora_utc(),
+    })
+    return jsonify({"sucesso": True})
+
+
+@app.route("/enviar-suporte", methods=["POST"])
+def enviar_suporte():
+    nome = (request.form.get("nome") or "").strip()
+    gmail = (request.form.get("gmail") or "").strip().lower()
+    mensagem = (request.form.get("mensagem") or "").strip()[:120]
+    if not nome or not gmail or not mensagem:
+        return jsonify({"sucesso": False, "erro": "Preencha todos os campos."}), 400
+    suporte_collection.insert_one({
+        "id": str(uuid.uuid4()),
+        "nome": nome,
+        "gmail": gmail,
+        "mensagem": mensagem,
+        "criado_em": agora_utc(),
+    })
+    return jsonify({"sucesso": True})
+
+
 # ==========================================
-# TEMPLATE DO SITE PRINCIPAL
+# ADMIN
 # ==========================================
+def requer_admin(fn):
+    def wrapper(*args, **kwargs):
+        if not session.get("admin_logado"):
+            return redirect(url_for("admin_login"))
+        return fn(*args, **kwargs)
+    wrapper.__name__ = fn.__name__
+    return wrapper
+
+
+@app.route("/admin/login", methods=["GET", "POST"])
+def admin_login():
+    erro = ""
+    if request.method == "POST":
+        if (request.form.get("senha") or "").strip() == ADMIN_SENHA.strip():
+            session["admin_logado"] = True
+            return redirect(url_for("admin_dashboard"))
+        erro = "Senha incorreta."
+    return render_template_string(LOGIN_HTML, erro=erro)
+
+
+@app.route("/admin/logout")
+def admin_logout():
+    session.pop("admin_logado", None)
+    return redirect(url_for("admin_login"))
+
+
+@app.route("/admin")
+@requer_admin
+def admin_dashboard():
+    videos_vip = list(videos_collection.find({}, {"_id": 0}).sort("criado_em", -1))
+    videos_gratis = list(videos_gratis_collection.find({}, {"_id": 0}).sort("criado_em", -1))
+    envios = list(envios_collection.find({}, {"_id": 0}).sort("criado_em", -1))
+    mensagens = list(suporte_collection.find({}, {"_id": 0}).sort("criado_em", -1))
+    assinaturas = list(assinaturas_collection.find({"status": "aprovado"}, {"_id": 0}).sort("aprovado_em", -1))
+
+    agora = agora_utc()
+    usuarios_vip = []
+    for u in usuarios_collection.find({}, {"_id": 0, "senha_hash": 0}):
+        exp = normalizar_data(u.get("vip_expires_at"))
+        if exp and exp > agora:
+            u["exp_fmt"] = exp.strftime("%d/%m/%Y %H:%M UTC")
+            usuarios_vip.append(u)
+
+    return render_template_string(
+        DASHBOARD_HTML,
+        videos_vip=videos_vip,
+        videos_gratis=videos_gratis,
+        envios=envios,
+        mensagens=mensagens,
+        assinaturas=assinaturas,
+        usuarios_vip=usuarios_vip,
+    )
+
+
+@app.route("/admin/adicionar", methods=["GET", "POST"])
+@requer_admin
+def admin_adicionar():
+    erro = ""
+    if request.method == "POST":
+        tipo = request.form.get("tipo_video", "vip")
+        titulo = (request.form.get("titulo") or "").strip()
+        url_video = (request.form.get("url_video") or "").strip()
+        thumbnail = (request.form.get("thumbnail_link") or "").strip() or CAPA_PADRAO
+        duracao = (request.form.get("duracao") or "").strip()
+        tamanho = (request.form.get("tamanho") or "").strip()
+
+        if not titulo or not url_video:
+            erro = "Preencha título e URL do vídeo."
+        else:
+            doc = {
+                "id": str(uuid.uuid4()),
+                "titulo": titulo,
+                "url_video": url_video,
+                "thumbnail": thumbnail,
+                "duracao": duracao,
+                "tamanho": tamanho,
+                "views": 0,
+                "likes": 0,
+                "criado_em": agora_utc(),
+            }
+            col = videos_gratis_collection if tipo == "gratis" else videos_collection
+            col.insert_one(doc)
+            return redirect(url_for("admin_dashboard"))
+    return render_template_string(ADICIONAR_HTML, erro=erro)
+
+
+@app.route("/admin/excluir/<tipo>/<video_id>")
+@requer_admin
+def admin_excluir(tipo, video_id):
+    col = videos_collection if tipo == "vip" else videos_gratis_collection
+    col.delete_one({"id": video_id})
+    return redirect(url_for("admin_dashboard"))
+
+
+@app.route("/admin/revogar-vip/<usuario_id>")
+@requer_admin
+def admin_revogar_vip(usuario_id):
+    usuarios_collection.update_one({"id": usuario_id}, {"$set": {"vip_expires_at": None, "vip_plano": None}})
+    return redirect(url_for("admin_dashboard"))
+
+
 HTML_SITE = """<!DOCTYPE html>
 <html lang="pt-BR">
 <head>
-    <meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>Plataforma de Vídeos VIP e Gratuitos</title>
-    <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.0.0/css/all.min.css">
-    <style>
-        * {margin:0;padding:0;box-sizing:border-box;}
-        body { background-color: #0d0d0d; color: #fff; display: flex; flex-direction: column; align-items: center; justify-content: space-between; min-height: 100vh; font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif; text-align: center; }
-        header { width: 100%; background: #161b22; padding: 15px 20px; display: flex; justify-content: space-between; align-items: center; border-bottom: 1px solid #30363d; }
-        header h1 { font-size: 18px; color: #25d366; }
-        .btn-enviar-topo { background: #238636; color: #fff; padding: 8px 16px; border-radius: 20px; font-size: 13px; font-weight: bold; text-decoration: none; cursor: pointer; }
-        
-        .main-content { flex: 1; width: 100%; padding: 25px 15px; display: flex; flex-direction: column; align-items: center; }
-        .secao-titulo { font-size: 18px; color: #25d366; margin: 25px 0 15px 0; font-weight: bold; width: 100%; max-width: 580px; text-align: left; border-left: 4px solid #25d366; padding-left: 8px; }
-        
-        #container-misturado { width: 100%; max-width: 580px; display: flex; flex-direction: column; gap: 30px; }
-        .video-title { font-size: 16px; font-weight: 600; color: #e0e0e0; text-align: left; width: 100%; display: flex; align-items: center; justify-content: space-between; margin-bottom: 8px;}
-        .video-title span.detalhes-info { font-size: 12px; color: #8b949e; font-weight: normal; }
-        .video-title i { color: #25d366; margin-right: 5px; }
-        
-        .video-container { width: 100%; aspect-ratio: 16 / 9; border-radius: 14px; overflow: hidden; position: relative; background: #0d0d0d; box-shadow: 0px 15px 35px rgba(0,0,0,0.95); }
-        .video-container video { width: 100%; height: 100%; object-fit: cover; cursor: pointer; }
-        
-        .capa-bloqueada { width: 100%; height: 100%; position: absolute; top: 0; left: 0; background-size: cover; background-position: center; display: flex; flex-direction: column; align-items: center; justify-content: center; backdrop-filter: blur(6px); z-index: 5; cursor: pointer; }
-        .capa-bloqueada::before { content: ""; position: absolute; top:0; left:0; width:100%; height:100%; background: rgba(0,0,0,0.75); }
-        .conteudo-bloqueio { position: relative; z-index: 6; display: flex; flex-direction: column; align-items: center; gap: 12px; padding: 0 15px; pointer-events: none; }
-        .conteudo-bloqueio i { font-size: 42px; color: #25d366; text-shadow: 0 0 15px rgba(37,211,102,0.6); }
-        .conteudo-bloqueio p { font-size: 15px; font-weight: 600; color: #fff; }
-
-        .btn-acao { display: inline-flex; align-items: center; justify-content: center; gap: 8px; background: linear-gradient(135deg, #25d366, #1ebe57); border: none; color: #000 !important; font-weight: 700; text-decoration: none; padding: 12px 24px; font-size: 15px; border-radius: 25px; cursor: pointer; box-shadow: 0 4px 15px rgba(37,211,102,0.4); pointer-events: auto; }
-        .btn-desbloquear-gratis { background: linear-gradient(135deg, #229ED9, #1b85b8); color: #fff !important; }
-
-        .video-stats-bar { display: flex; justify-content: space-between; align-items: center; width: 100%; background: #161b22; padding: 10px 15px; border-radius: 0 0 14px 14px; border: 1px solid #30363d; border-top: none; font-size: 13px; color: #8b949e; }
-        .btn-like { background: transparent; border: none; color: #fff; cursor: pointer; font-size: 14px; display: flex; align-items: center; gap: 6px; transition: color 0.2s; }
-        .btn-like:hover, .btn-like.curtido { color: #da3633; }
-        .btn-like i { font-size: 16px; }
-
-        .banner-ad { margin: 15px auto; width: 100%; display: flex; justify-content: center; }
-        
-        footer { width: 100%; background: #050505; border-top: 1px solid #1f1f1f; padding: 30px 15px; font-size: 14px; color: #777; margin-top: 40px; text-align: center; }
-        .footer-links { margin-bottom: 12px; display: flex; justify-content: center; flex-wrap: wrap; gap: 20px; }
-        footer a { color: #aaa; text-decoration: none; transition: color 0.2s; font-size: 14px; }
-        footer a:hover { color: #25d366; }
-        
-        .modal { display: none; position: fixed; z-index: 9999; left: 0; top: 0; width: 100%; height: 100%; background: rgba(0,0,0,0.85); backdrop-filter: blur(8px); align-items: center; justify-content: center; padding: 20px; overflow-y: auto; }
-        .modal-content { background: linear-gradient(160deg, #161b22, #0d1117); border: 1px solid #30363d; border-radius: 18px; max-width: 480px; width: 100%; padding: 30px; position: relative; text-align: left; box-shadow: 0 20px 40px rgba(0,0,0,0.9); max-height: 90vh; overflow-y: auto; }
-        .modal-content h2 { color: #fff; font-size: 20px; margin-bottom: 15px; border-bottom: 1px solid #21262d; padding-bottom: 10px; display: flex; align-items: center; gap: 10px; }
-        .modal-content h2 i { color: #25d366; }
-        .close-btn { position: absolute; top: 20px; right: 20px; font-size: 22px; color: #8b949e; cursor: pointer; background: #21262d; width: 36px; height: 36px; border-radius: 50%; display: flex; align-items: center; justify-content: center; }
-        .close-btn:hover { background: #da3633; color: #fff; }
-        
-        .form-group { margin-bottom: 15px; }
-        .form-group label { display: block; font-size: 13px; color: #8b949e; margin-bottom: 6px; font-weight: 600; }
-        .form-control { width: 100%; padding: 12px; background: #0d1117; border: 1px solid #30363d; color: #fff; border-radius: 8px; font-size: 14px; }
-        textarea.form-control { height: 80px; resize: none; }
-        .instrucao-box { background: #0d1117; border-left: 3px solid #229ED9; padding: 10px; font-size: 12px; color: #8b949e; margin-bottom: 15px; border-radius: 0 8px 8px 0; line-height: 1.4; }
-        .checkbox-group { display: flex; align-items: flex-start; gap: 10px; font-size: 12px; color: #c9d1d9; margin: 15px 0; text-align: left; }
-        .checkbox-group input { margin-top: 3px; transform: scale(1.2); }
-
-        #toast-notificacao { visibility: hidden; min-width: 280px; background-color: #238636; color: #fff; text-align: center; border-radius: 12px; padding: 16px; position: fixed; z-index: 100000; left: 50%; bottom: 30px; transform: translateX(-50%); font-size: 15px; font-weight: 600; box-shadow: 0 5px 20px rgba(0,0,0,0.5); opacity: 0; transition: opacity 0.3s, bottom 0.3s; }
-        #toast-notificacao.show { visibility: visible; opacity: 1; bottom: 50px; }
-        .vazio { color: #888; font-size: 15px; padding: 30px; background: #161b22; border-radius: 12px; border: 1px solid #30363d; width: 100%; }
-    </style>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>FLOW VIP & Grátis</title>
+  <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.0.0/css/all.min.css">
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; font-family: 'Segoe UI', sans-serif; }
+    body { background: #0b0d10; color: #f3f4f6; min-height: 100vh; }
+    .blur-gate { filter: blur(12px); pointer-events: none; user-select: none; }
+    header { position: sticky; top: 0; z-index: 50; background: rgba(15,19,25,.92); backdrop-filter: blur(10px); border-bottom: 1px solid #232a35; padding: 14px 18px; display: flex; flex-wrap: wrap; gap: 10px; justify-content: space-between; align-items: center; }
+    .brand { font-weight: 800; color: #25d366; font-size: 18px; display: flex; align-items: center; gap: 8px; }
+    .nav-actions { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+    .btn { border: none; border-radius: 10px; padding: 9px 14px; font-weight: 700; font-size: 13px; cursor: pointer; text-decoration: none; display: inline-flex; align-items: center; gap: 6px; }
+    .btn-green { background: #25d366; color: #06110a; }
+    .btn-gold { background: #fbbf24; color: #111; }
+    .btn-dark { background: #1e2530; color: #f3f4f6; border: 1px solid #323c4d; }
+    .pill-vip { background: rgba(251,191,36,.15); color: #fbbf24; border: 1px solid rgba(251,191,36,.4); padding: 6px 12px; border-radius: 999px; font-size: 12px; font-weight: 700; }
+    main { max-width: 720px; margin: 0 auto; padding: 24px 14px 70px; }
+    .plan-bar { background: #131820; border: 1px solid #263040; border-radius: 16px; padding: 18px; margin-bottom: 24px; }
+    .plan-bar h2 { font-size: 17px; margin-bottom: 6px; color: #fff; }
+    .plan-bar p { font-size: 13px; color: #9ca3af; margin-bottom: 14px; }
+    .plans-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(145px, 1fr)); gap: 10px; }
+    .plan-card { background: #0c1016; border: 1px solid #2b3546; border-radius: 12px; padding: 12px; text-align: left; }
+    .plan-card strong { display: block; font-size: 14px; color: #fff; }
+    .plan-card .price { color: #25d366; font-size: 18px; font-weight: 800; margin: 4px 0; }
+    .plan-card small { color: #9ca3af; display: block; margin-bottom: 10px; }
+    .section-title { font-size: 17px; font-weight: 800; margin: 26px 0 12px; display: flex; align-items: center; gap: 8px; }
+    .video-card { background: #131820; border: 1px solid #232a35; border-radius: 16px; overflow: hidden; margin-bottom: 18px; }
+    .video-head { padding: 12px 14px; display: flex; justify-content: space-between; gap: 10px; font-size: 14px; font-weight: 700; }
+    .video-box { position: relative; width: 100%; aspect-ratio: 16/9; background: #000; }
+    .video-box video { width: 100%; height: 100%; object-fit: cover; }
+    .lock-overlay { position: absolute; inset: 0; background-size: cover; background-position: center; display: flex; align-items: center; justify-content: center; }
+    .lock-overlay::before { content: ""; position: absolute; inset: 0; background: rgba(0,0,0,.72); backdrop-filter: blur(5px); }
+    .lock-inner { position: relative; z-index: 2; text-align: center; padding: 16px; }
+    .video-foot { padding: 10px 14px; display: flex; justify-content: space-between; color: #9ca3af; font-size: 13px; border-top: 1px solid #232a35; }
+    .like-btn { background: none; border: none; color: #f3f4f6; cursor: pointer; font-weight: 700; }
+    .ad-slot { background: #11161e; border: 1px dashed #2e3848; border-radius: 12px; padding: 12px; text-align: center; margin: 18px 0; }
+    .modal { display: none; position: fixed; inset: 0; z-index: 999; background: rgba(0,0,0,.82); backdrop-filter: blur(6px); align-items: center; justify-content: center; padding: 16px; }
+    .modal.show { display: flex; }
+    .modal-box { background: #131820; border: 1px solid #2d3748; border-radius: 18px; max-width: 440px; width: 100%; padding: 24px; position: relative; max-height: 90vh; overflow-y: auto; }
+    .modal-box h3 { margin-bottom: 12px; font-size: 19px; color: #25d366; }
+    .field { margin-bottom: 12px; }
+    .field label { display: block; font-size: 12px; color: #9ca3af; margin-bottom: 5px; }
+    .field input, .field textarea { width: 100%; padding: 11px; border-radius: 10px; border: 1px solid #2d3748; background: #0b0e14; color: #fff; }
+    .close-x { position: absolute; top: 14px; right: 14px; background: #1f2733; color: #fff; border: none; width: 32px; height: 32px; border-radius: 50%; cursor: pointer; }
+    .age-modal { display: flex; position: fixed; inset: 0; z-index: 2000; background: rgba(5,7,10,.68); backdrop-filter: blur(10px); align-items: center; justify-content: center; padding: 16px; }
+    .age-box { background: #121720; border: 2px solid #25d366; border-radius: 20px; max-width: 420px; width: 100%; padding: 28px; text-align: center; }
+    .age-btns { display: flex; gap: 12px; margin-top: 20px; }
+    .age-btns button { flex: 1; padding: 13px; border-radius: 12px; font-weight: 800; font-size: 15px; cursor: pointer; border: none; }
+    footer { text-align: center; color: #6b7280; font-size: 13px; padding: 24px 14px 40px; border-top: 1px solid #1c222b; }
+    footer a { color: #25d366; margin: 0 8px; text-decoration: none; }
+  </style>
 </head>
-<body oncontextmenu="return false;">
-  
-  <header>
-      <h1><i class="fa-solid fa-play-circle"></i> Vídeos VIP & Grátis</h1>
-      <button onclick="openModal('modalEnviarVideo')" class="btn-enviar-topo"><i class="fa-solid fa-cloud-arrow-up"></i> Enviar Meu Vídeo</button>
-  </header>
+<body>
 
-  <div class="main-content">
-    <div id="container-misturado">
-        
-        <!-- VÍDEOS GRATUITOS (CADA UM EXIGE SEU PRÓPRIO DESBLOQUEIO INDIVIDUAL) -->
-        <div class="secao-titulo"><i class="fa-solid fa-gift"></i> Vídeos Gratuitos (Desbloqueie Individualmente com Anúncio)</div>
-        {% if videos_gratis %}
-            {% for video in videos_gratis %}
-            <div>
-                <div class="video-title">
-                    <span><i class="fa-solid fa-video"></i>{{ video.titulo }}</span>
-                    <span class="detalhes-info">
-                        {% if video.duracao %}⏱️ {{ video.duracao }}{% endif %} 
-                        {% if video.tamanho %} | 📦 {{ video.tamanho }}{% endif %}
-                    </span>
-                </div>
-                
-                <div class="video-container" id="containerGratis_{{ video.id }}">
-                    {% if video.id in desbloqueios_gratis %}
-                    <video id="vidGratis_{{ video.id }}" src="{{ video.url_video }}" controls controlslist="nodownload" onplay="handlePlayGratis('{{ video.id }}')" onpause="handlePauseGratis('{{ video.id }}')" onclick="handleVideoClick('{{ video.id }}')" onended="handleEndedGratis('{{ video.id }}')" onloadedmetadata="setupFullscreenListener('{{ video.id }}')"></video>
-                    {% else %}
-                    <div class="capa-bloqueada" id="capaGratis_{{ video.id }}" style="background-image: url('{{ video.thumbnail }}');" onclick="desbloquearVideoGratis('{{ video.id }}', '{{ video.url_video }}')">
-                        <div class="conteudo-bloqueio">
-                            <i class="fa-solid fa-play-circle"></i>
-                            <p>Vídeo Gratuito</p>
-                            <button class="btn-acao btn-desbloquear-gratis">
-                                <i class="fa-solid fa-unlock"></i> Assistir Este Vídeo (Ver Anúncio)
-                            </button>
-                        </div>
-                    </div>
-                    {% endif %}
-                </div>
-                <div class="video-stats-bar">
-                    <span><i class="fa-solid fa-eye"></i> <span id="view_gratis_{{ video.id }}">{{ video.views }}</span> visualizações</span>
-                    <button class="btn-like {% if video.id in likes_usuario %}curtido{% endif %}" onclick="curtirVideo('gratis', '{{ video.id }}')">
-                        <i class="fa-solid fa-heart"></i> <span id="like_gratis_{{ video.id }}">{{ video.likes }}</span>
-                    </button>
-                </div>
-            </div>
-            {% endfor %}
-        {% else %}
-            <div class="vazio">Nenhum vídeo gratuito no momento.</div>
-        {% endif %}
-
-        <!-- ANÚNCIO ADSTERRA ENTRE OS VÍDEOS GRATUITOS E VIP -->
-        <div class="banner-ad">
-            <script>
-              atOptions = {
-                'key' : 'e64f39c609130dc8030efa1e7737a3bd',
-                'format' : 'iframe',
-                'height' : 50,
-                'width' : 320,
-                'params' : {}
-              };
-            </script>
-            <script src="https://bicea.org/22/e64f39c609130dc8030efa1e7737a3bd"></script>
-        </div>
-
-        <!-- VÍDEOS VIP PAGOS (CADA UM EXIGE SEU PRÓPRIO PAGAMENTO INDIVIDUAL) -->
-        <div class="secao-titulo" style="margin-top: 20px;"><i class="fa-solid fa-crown" style="color: #ffd700;"></i> Vídeos Exclusivos VIP (Pagamento Individual)</div>
-        {% if videos %}
-            {% for video in videos %}
-            <div>
-                <div class="video-title">
-                    <span><i class="fa-solid fa-fire"></i>{{ video.titulo }}</span>
-                    <span class="detalhes-info">
-                        {% if video.duracao %}⏱️ {{ video.duracao }}{% endif %} 
-                        {% if video.tamanho %} | 📦 {{ video.tamanho }}{% endif %}
-                    </span>
-                </div>
-                
-                <div class="video-container" id="containerVideo_{{ video.id }}">
-                    {% if video.id in videos_pagos_ids %}
-                    <video src="{{ video.url_video }}" controls controlslist="nodownload" onclick="handleVideoClickVIP('{{ video.id }}')" onplay="registrarView('vip', '{{ video.id }}')"></video>
-                    {% else %}
-                    <div class="capa-bloqueada" id="capa_{{ video.id }}" style="background-image: url('{{ video.thumbnail }}');" onclick="abrirModalLiberar('{{ video.id }}', '{{ video.titulo }}', '{{ video.tamanho }}', '{{ video.duracao }}', '{{ video.preco }}')">
-                        <div class="conteudo-bloqueio">
-                            <i class="fa-solid fa-lock"></i>
-                            <p>Vídeo Exclusivo Bloqueado</p>
-                            <button class="btn-acao">
-                                <i class="fa-solid fa-lock-open"></i> Liberar Apenas Este VIP (R$ {{ video.preco }})
-                            </button>
-                        </div>
-                    </div>
-                    {% endif %}
-                </div>
-                <div class="video-stats-bar">
-                    <span><i class="fa-solid fa-eye"></i> <span id="view_vip_{{ video.id }}">{{ video.views }}</span> visualizações</span>
-                    <button class="btn-like {% if video.id in likes_usuario %}curtido{% endif %}" onclick="curtirVideo('vip', '{{ video.id }}')">
-                        <i class="fa-solid fa-heart"></i> <span id="like_vip_{{ video.id }}">{{ video.likes }}</span>
-                    </button>
-                </div>
-            </div>
-            {% endfor %}
-        {% else %}
-            <div class="vazio">Nenhum vídeo VIP cadastrado no momento.</div>
-        {% endif %}
-
-        <!-- ANÚNCIOS DO ADSTERRA -->
-        <div class="banner-ad">
-            <script async="async" data-cfasync="false" src="https://bicea.org/21/1fd37c2a1d9d1e19537dc1d7d97cdc9b"></script>
-            <div id="container-1fd37c2a1d9d1e19537dc1d7d97cdc9b"></div>
-        </div>
-
+{% if not idade_18_ok %}
+<div class="age-modal" id="ageGate">
+  <div class="age-box">
+    <div style="font-size:38px;margin-bottom:8px;">🔞</div>
+    <h2 style="margin-bottom:10px;">Conteúdo Exclusivo +18</h2>
+    <p style="font-size:14px;color:#cbd5e1;line-height:1.5;">Este site contém materiais destinados exclusivamente a maiores de 18 anos. Você confirma que tem 18 anos ou mais?</p>
+    <div class="age-btns">
+      <button style="background:#25d366;color:#06110a;" onclick="responderIdade(true)">Sim, tenho +18</button>
+      <button style="background:#dc2626;color:#fff;" onclick="responderIdade(false)">Não</button>
     </div>
   </div>
+</div>
+{% endif %}
 
-    <footer>
-        <div class="footer-links">
-            <a href="#" onclick="openModal('termsModal'); return false;">Termos de Uso</a>
-            <a href="#" onclick="openModal('privacyModal'); return false;">Política de Privacidade</a>
-            <a href="#" onclick="openModal('supportModal'); return false;">Suporte</a>
+<div id="siteShell" class="{% if not idade_18_ok %}blur-gate{% endif %}">
+  <header>
+    <div class="brand"><i class="fa-solid fa-play-circle"></i> FLOW VIP</div>
+    <div class="nav-actions">
+      {% if user %}
+        {% if is_vip %}
+          <span class="pill-vip"><i class="fa-solid fa-crown"></i> VIP ativo ({{ vip_restante }})</span>
+        {% else %}
+          <span class="pill-vip" style="color:#9ca3af;border-color:#374151;background:rgba(255,255,255,.04);">Conta gratuita</span>
+        {% endif %}
+        <span style="font-size:13px;color:#d1d5db;">@{{ user.username }}</span>
+        <button class="btn btn-dark" onclick="sairConta()">Sair</button>
+      {% else %}
+        <button class="btn btn-green" onclick="abrirModal('modalAuth')"><i class="fa-solid fa-user-plus"></i> Criar Conta / Entrar</button>
+      {% endif %}
+      <button class="btn btn-dark" onclick="abrirModal('modalCriador')"><i class="fa-solid fa-cloud-arrow-up"></i> Enviar Vídeo</button>
+    </div>
+  </header>
+
+  <main>
+    <section class="plan-bar">
+      <h2><i class="fa-solid fa-crown" style="color:#fbbf24;"></i> Passe VIP — Desbloqueie TODOS os vídeos pagos</h2>
+      <p>Tempo controlado no servidor. Ao expirar, a conta retorna automaticamente para os vídeos gratuitos.</p>
+      <div class="plans-grid">
+        {% for pid, p in planos.items() %}
+        <div class="plan-card">
+          <strong>{{ p.nome }}</strong>
+          <div class="price">R$ {{ "%.2f"|format(p.valor) }}</div>
+          <small>Acesso por {{ p.label }}</small>
+          <button class="btn btn-gold" style="width:100%;justify-content:center;" onclick="iniciarAssinatura('{{ pid }}')">Assinar</button>
         </div>
-        <p>2020 - 2027 &copy; Todos os direitos reservados</p>
-    </footer>
+        {% endfor %}
+      </div>
+    </section>
 
-    <!-- MODAL DE ENVIO DE VÍDEO DO CRIADOR (CATBOX) -->
-    <div id="modalEnviarVideo" class="modal" onclick="closeModalOutside(event,'modalEnviarVideo')">
-        <div class="modal-content" onclick="event.stopPropagation()">
-            <span class="close-btn" onclick="closeModal('modalEnviarVideo')">&times;</span>
-            <h2><i class="fa-solid fa-cloud-arrow-up"></i> Enviar Meu Vídeo</h2>
-            
-            <div class="instrucao-box">
-                <b>Como enviar pelo Catbox.moe:</b><br>
-                1. Acesse o site <b>catbox.moe</b> no seu navegador.<br>
-                2. Faça o upload do seu arquivo de vídeo.<br>
-                3. Copie o <b>Link Direto do Arquivo</b> gerado (terminado em .mp4).<br>
-                4. Cole o link no campo abaixo. O site cobra uma taxa fixa de R$ 5,00 por venda.
+    <div class="section-title"><i class="fa-solid fa-crown" style="color:#fbbf24;"></i> Vídeos VIP (Exclusivos)</div>
+    {% for v in videos_vip %}
+    <article class="video-card">
+      <div class="video-head">
+        <span>{{ v.titulo }}</span>
+        <span style="color:#9ca3af;font-size:12px;">{{ v.duracao }} {{ '· ' + v.tamanho if v.tamanho else '' }}</span>
+      </div>
+      <div class="video-box">
+        {% if is_vip %}
+          <video src="{{ v.url_video }}" controls controlslist="nodownload" onplay="fetch('/incrementar-view/vip/{{ v.id }}',{method:'POST'})"></video>
+        {% else %}
+          <div class="lock-overlay" style="background-image:url('{{ v.thumbnail }}')">
+            <div class="lock-inner">
+              <i class="fa-solid fa-lock" style="font-size:34px;color:#fbbf24;margin-bottom:8px;"></i>
+              <p style="font-weight:700;margin-bottom:10px;">Disponível apenas para assinantes VIP</p>
+              <button class="btn btn-gold" onclick="abrirModal('modalPlanos')">Ver Planos VIP (a partir de R$ 5)</button>
             </div>
+          </div>
+        {% endif %}
+      </div>
+      <div class="video-foot">
+        <span><i class="fa-solid fa-eye"></i> {{ v.views }}</span>
+        <button class="like-btn" onclick="curtir('vip','{{ v.id }}',this)"><i class="fa-solid fa-heart"></i> <span>{{ v.likes }}</span></button>
+      </div>
+    </article>
+    {% else %}
+      <p style="color:#9ca3af;margin-bottom:16px;">Nenhum vídeo VIP cadastrado ainda.</p>
+    {% endfor %}
 
-            <form id="formEnviarCriador" onsubmit="enviarVideoCriadorForm(event)">
-                <div class="form-group">
-                    <label>Seu Nome Completo *</label>
-                    <input type="text" name="nome" class="form-control" required placeholder="Digite seu nome">
-                </div>
-                <div class="form-group">
-                    <label>Seu Gmail (para contato) *</label>
-                    <input type="email" name="gmail" class="form-control" required placeholder="seuemail@gmail.com">
-                </div>
-                <div class="form-group">
-                    <label>Sua Chave Pix (para receber seus lucros) *</label>
-                    <input type="text" name="chave_pix" class="form-control" required placeholder="CPF, E-mail, Telefone ou Chave Aleatória">
-                </div>
-                <div class="form-group">
-                    <label>Título do Vídeo *</label>
-                    <input type="text" name="titulo" class="form-control" required placeholder="Título chamativo para o vídeo">
-                </div>
-                <div class="form-group">
-                    <label>Link Direto do Vídeo (Catbox.moe) *</label>
-                    <input type="text" name="url_video" class="form-control" required placeholder="https://files.catbox.moe/xxxxxx.mp4">
-                </div>
-                <div class="form-group">
-                    <label>Quanto você quer cobrar pelo vídeo? (R$) *</label>
-                    <input type="number" step="0.01" min="1.00" name="preco" class="form-control" required placeholder="Ex: 10.00">
-                    <small style="color: #8b949e; font-size: 11px;">Taxa da plataforma: R$ 5,00. O preço final para o cliente será o valor escolhido + R$ 5,00.</small>
-                </div>
-                
-                <div class="checkbox-group">
-                    <input type="checkbox" name="termo" id="chkTermo" required>
-                    <label for="chkTermo" style="font-size:11px; color:#8b949e; margin:0; cursor:pointer;">Por sua conta em risco, você confirma que seus dados estão certos e o conteúdo é de sua pessoa ou tem autorização expressa para comercialização.</label>
-                </div>
-
-                <button type="submit" class="btn-acao" style="width:100%; padding:12px; font-size:14px; margin-top:10px;">Enviar Vídeo para Análise</button>
-            </form>
-        </div>
+    <div class="ad-slot">
+      <script>
+        atOptions = { 'key': 'e64f39c609130dc8030efa1e7737a3bd', 'format': 'iframe', 'height': 50, 'width': 320, 'params': {} };
+      </script>
+      <script src="https://bicea.org/22/e64f39c609130dc8030efa1e7737a3bd"></script>
     </div>
 
-    <!-- MODAL DE LIBERAÇÃO PIX -->
-    <div id="modalLiberar" class="modal" onclick="closeModalOutside(event,'modalLiberar')">
-        <div class="modal-content" onclick="event.stopPropagation()">
-            <span class="close-btn" onclick="closeModal('modalLiberar')">&times;</span>
-            <h2><i class="fa-solid fa-shield-halved"></i> Liberação Instantânea</h2>
-            <p id="modalTituloVid" style="color:#f0f6fc; font-weight:600; margin-bottom:12px; font-size:14px;"></p>
-            <div class="modal-info-box" style="background:#0d1117; border:1px solid #21262d; border-radius:10px; padding:12px 15px; margin-bottom:15px; text-align:left;">
-                <p style="color:#8b949e; font-size:13px; margin-bottom:6px; display:flex; justify-content:space-between;">Tamanho: <span id="modalTamanho" style="color:#f0f6fc;">Não informado</span></p>
-                <p style="color:#8b949e; font-size:13px; margin-bottom:6px; display:flex; justify-content:space-between;">Duração: <span id="modalDuracao" style="color:#f0f6fc;">Não informada</span></p>
-                <p style="color:#8b949e; font-size:13px; display:flex; justify-content:space-between;">Valor: <span style="color:#25d366; font-size:15px; font-weight:bold;">R$ <span id="modalPreco"></span></span></p>
+    <div class="section-title"><i class="fa-solid fa-gift" style="color:#25d366;"></i> Vídeos Gratuitos (Com Anúncio)</div>
+    {% for v in videos_gratis %}
+    <article class="video-card">
+      <div class="video-head">
+        <span>{{ v.titulo }}</span>
+        <span style="color:#9ca3af;font-size:12px;">{{ v.duracao }}</span>
+      </div>
+      <div class="video-box" id="gratisBox_{{ v.id }}">
+        {% if v.id in desbloqueios_gratis %}
+          <video src="{{ v.url_video }}" controls controlslist="nodownload" onplay="fetch('/incrementar-view/gratis/{{ v.id }}',{method:'POST'})"></video>
+        {% else %}
+          <div class="lock-overlay" style="background-image:url('{{ v.thumbnail }}')">
+            <div class="lock-inner">
+              <button class="btn btn-green" onclick="desbloquearGratis('{{ v.id }}','{{ v.url_video }}')"><i class="fa-solid fa-unlock"></i> Liberar Vídeo Grátis</button>
             </div>
-            <button onclick="gerarPixModal()" class="btn-acao" style="width:100%; padding:12px; font-size:14px;">Gerar Chave Pix de Pagamento</button>
-            <div id="areaPixGerado" style="display:none; margin-top: 12px;">
-                <p style="font-size:11px; color:#8b949e; margin-bottom:4px;">Copie o código abaixo e pague no app do seu banco:</p>
-                <textarea id="pixCopiaCola" style="width:100%; height:75px; background:#0d1117; color:#25d366; border:1px solid #30363d; border-radius:10px; padding:10px; font-family:monospace; font-size:11px; text-align:center; resize:none;" readonly></textarea>
-                <button onclick="copiarPixReal()" class="btn-acao" style="width:100%; background: linear-gradient(135deg, #229ED9, #1b85b8); color:#fff !important; margin-top:8px; padding:10px;"><i class="fa-solid fa-copy"></i> Copiar Código Pix</button>
-                <p id="statusPagamento" style="font-size:12px; color:#e3b341; margin-top:10px; text-align:center;"><i class="fa-solid fa-spinner fa-spin"></i> Aguardando confirmação do pagamento...</p>
-            </div>
-        </div>
+          </div>
+        {% endif %}
+      </div>
+      <div class="video-foot">
+        <span><i class="fa-solid fa-eye"></i> {{ v.views }}</span>
+        <button class="like-btn" onclick="curtir('gratis','{{ v.id }}',this)"><i class="fa-solid fa-heart"></i> <span>{{ v.likes }}</span></button>
+      </div>
+    </article>
+    {% else %}
+      <p style="color:#9ca3af;">Nenhum vídeo gratuito cadastrado ainda.</p>
+    {% endfor %}
+  </main>
+
+  <footer>
+    <a href="#" onclick="abrirModal('modalTermos');return false;">Termos de Uso</a>
+    <a href="#" onclick="abrirModal('modalPriv');return false;">Privacidade</a>
+    <a href="#" onclick="abrirModal('modalSuporte');return false;">Suporte</a>
+    <p style="margin-top:8px;">&copy; 2027 FLOW VIP</p>
+  </footer>
+</div>
+
+<!-- MODAL CONTA -->
+<div class="modal" id="modalAuth">
+  <div class="modal-box">
+    <button class="close-x" onclick="fecharModal('modalAuth')">&times;</button>
+    <h3>Criar Conta / Entrar</h3>
+    <div style="display:flex;gap:8px;margin-bottom:14px;">
+      <button class="btn btn-green" style="flex:1;justify-content:center;" onclick="modoAuth('cad')">Cadastrar</button>
+      <button class="btn btn-dark" style="flex:1;justify-content:center;" onclick="modoAuth('login')">Entrar</button>
     </div>
+    <form id="formCad" onsubmit="enviarAuth(event,'/auth/cadastrar')">
+      <div class="field"><label>Gmail / E-mail</label><input type="email" name="email" required placeholder="voce@gmail.com"></div>
+      <div class="field"><label>Nome de usuário</label><input type="text" name="username" required placeholder="seu_usuario"></div>
+      <div class="field"><label>Senha (mín. 6 caracteres)</label><input type="password" name="senha" required minlength="6"></div>
+      <button class="btn btn-green" style="width:100%;justify-content:center;">Criar Conta</button>
+    </form>
+    <form id="formLogin" style="display:none;" onsubmit="enviarAuth(event,'/auth/entrar')">
+      <div class="field"><label>E-mail ou nome de usuário</label><input type="text" name="identificador" required></div>
+      <div class="field"><label>Senha</label><input type="password" name="senha" required></div>
+      <button class="btn btn-green" style="width:100%;justify-content:center;">Entrar</button>
+    </form>
+  </div>
+</div>
 
-    <!-- MODAL DE SUPORTE -->
-    <div id="supportModal" class="modal" onclick="closeModalOutside(event,'supportModal')">
-        <div class="modal-content" onclick="event.stopPropagation()">
-            <span class="close-btn" onclick="closeModal('supportModal')">&times;</span>
-            <h2><i class="fa-solid fa-headset"></i> Central de Suporte</h2>
-            <form id="formSuporte" onsubmit="enviarMensagemSuporte(event)">
-                <div class="form-group">
-                    <label>Seu Nome *</label>
-                    <input type="text" name="nome" class="form-control" required placeholder="Digite seu nome">
-                </div>
-                <div class="form-group">
-                    <label>Seu Gmail *</label>
-                    <input type="email" name="gmail" class="form-control" required placeholder="seuemail@gmail.com">
-                </div>
-                <div class="form-group">
-                    <label>Qual o seu problema? (Máx. 50 caracteres) *</label>
-                    <textarea name="mensagem" id="txtMensagem" class="form-control" maxlength="50" required placeholder="Descreva brevemente..." oninput="atualizarContador(this)"></textarea>
-                    <div style="font-size: 11px; color: #666; text-align: right; margin-top: 3px;"><span id="charCount">50</span> caracteres restantes</div>
-                </div>
-                <button type="submit" class="btn-acao" style="width:100%; padding:12px; font-size:14px; margin-top:5px;">Enviar Mensagem</button>
-            </form>
-        </div>
-    </div>
+<!-- MODAL PIX VIP -->
+<div class="modal" id="modalPixVip">
+  <div class="modal-box">
+    <button class="close-x" onclick="fecharModal('modalPixVip')">&times;</button>
+    <h3>Pagamento Pix VIP</h3>
+    <p id="pixResumo" style="font-size:14px;margin-bottom:10px;"></p>
+    <textarea id="pixCopia" readonly style="width:100%;height:84px;background:#0b0e14;color:#25d366;border:1px solid #2d3748;border-radius:10px;padding:8px;font-size:12px;"></textarea>
+    <button class="btn btn-green" style="width:100%;justify-content:center;margin-top:10px;" onclick="navigator.clipboard.writeText(document.getElementById('pixCopia').value)">Copiar Pix</button>
+    <p id="pixStatus" style="margin-top:12px;font-size:13px;color:#fbbf24;">Aguardando confirmação automática...</p>
+  </div>
+</div>
 
-    <!-- MODAL TERMOS DE USO -->
-    <div id="termsModal" class="modal" onclick="closeModalOutside(event,'termsModal')">
-        <div class="modal-content" onclick="event.stopPropagation()">
-            <span class="close-btn" onclick="closeModal('termsModal')">&times;</span>
-            <h2><i class="fa-solid fa-file-contract"></i> Termos de Uso</h2>
-            <p style="color:#8b949e; font-size:13px; line-height:1.5;">Ao utilizar nossa plataforma, você concorda estritamente com os termos de direitos autorais e transações financeiras.</p>
-        </div>
-    </div>
+<!-- MODAL PLANOS -->
+<div class="modal" id="modalPlanos">
+  <div class="modal-box">
+    <button class="close-x" onclick="fecharModal('modalPlanos')">&times;</button>
+    <h3>Escolha seu Plano VIP</h3>
+    {% for pid, p in planos.items() %}
+      <button class="btn btn-gold" style="width:100%;justify-content:space-between;margin-bottom:8px;" onclick="fecharModal('modalPlanos');iniciarAssinatura('{{ pid }}')">
+        <span>{{ p.nome }} ({{ p.label }})</span><span>R$ {{ "%.2f"|format(p.valor) }}</span>
+      </button>
+    {% endfor %}
+  </div>
+</div>
 
-    <!-- MODAL POLÍTICA DE PRIVACIDADE -->
-    <div id="privacyModal" class="modal" onclick="closeModalOutside(event,'privacyModal')">
-        <div class="modal-content" onclick="event.stopPropagation()">
-            <span class="close-btn" onclick="closeModal('privacyModal')">&times;</span>
-            <h2><i class="fa-solid fa-user-shield"></i> Política de Privacidade</h2>
-            <p style="color:#8b949e; font-size:13px; line-height:1.5;">Garantimos total segurança e sigilo dos seus dados de acesso e transações Pix.</p>
-        </div>
-    </div>
-    
-    <div id="toast-notificacao"><i class="fa-solid fa-circle-check"></i> <span id="toast-texto">Ação realizada com sucesso!</span></div>
+<!-- MODAL CRIADOR -->
+<div class="modal" id="modalCriador">
+  <div class="modal-box">
+    <button class="close-x" onclick="fecharModal('modalCriador')">&times;</button>
+    <h3>Enviar Vídeo (Criadores)</h3>
+    <form onsubmit="enviarCriador(event)">
+      <div class="field"><label>Nome</label><input name="nome" required></div>
+      <div class="field"><label>Gmail</label><input type="email" name="gmail" required></div>
+      <div class="field"><label>Chave Pix</label><input name="chave_pix" required></div>
+      <div class="field"><label>Título</label><input name="titulo" required></div>
+      <div class="field"><label>Link direto (.mp4)</label><input name="url_video" required placeholder="https://files.catbox.moe/..."></div>
+      <div class="field"><label>Valor base (R$)</label><input type="number" step="0.01" min="1" name="preco" value="10.00" required></div>
+      <label style="display:flex;gap:8px;font-size:12px;color:#cbd5e1;margin-bottom:12px;">
+        <input type="checkbox" name="autorizacao" required> Declaro ser o criador ou ter autorização expressa para publicar este conteúdo.
+      </label>
+      <button class="btn btn-green" style="width:100%;justify-content:center;">Enviar para Análise</button>
+    </form>
+  </div>
+</div>
 
-    <script>
-        let pixRealGlobal = "";
-        let videoIdGlobal = "";
-        let paymentIdGlobal = "";
-        let intervaloChecagem = null;
-        
-        const AD_URL_PLAY = "https://auctionr.org/4/5f6de430d75a855ddff7717775ff4ae3";
-        const AD_URL_FULLSCREEN = "https://asiafilm.org/4/8b4a6a2776963b1423e3699abe0c63e0";
-        const AD_URL_ENDED = "https://asiafilm.org/4/5875f3c51a281666d53e659422973930";
+<!-- MODAL SUPORTE -->
+<div class="modal" id="modalSuporte">
+  <div class="modal-box">
+    <button class="close-x" onclick="fecharModal('modalSuporte')">&times;</button>
+    <h3>Suporte</h3>
+    <form onsubmit="enviarSuporte(event)">
+      <div class="field"><label>Nome</label><input name="nome" required></div>
+      <div class="field"><label>Gmail</label><input type="email" name="gmail" required></div>
+      <div class="field"><label>Mensagem</label><textarea name="mensagem" maxlength="120" required></textarea></div>
+      <button class="btn btn-green" style="width:100%;justify-content:center;">Enviar</button>
+    </form>
+  </div>
+</div>
 
-        function dispararAnuncioControlado(urlAnuncio) {
-            let ultimoTempo = localStorage.getItem('ultimo_anuncio_tempo') || 0;
-            let agora = new Date().getTime();
-            let intervaloMinimo = 60 * 1000; // 1 minuto de suavização
+<!-- TERMOS E PRIVACIDADE -->
+<div class="modal" id="modalTermos">
+  <div class="modal-box">
+    <button class="close-x" onclick="fecharModal('modalTermos')">&times;</button>
+    <h3>Termos de Uso</h3>
+    <p style="font-size:13px;color:#cbd5e1;line-height:1.6;">
+      1. Plataforma destinada exclusivamente a maiores de 18 anos.<br>
+      2. Planos VIP (1h: R$5, 7d: R$10, 30d: R$35, 365d: R$200) liberam todos os vídeos pagos pelo período contratado, validado no servidor; ao expirar, a conta retorna ao modo gratuito.<br>
+      3. Criadores só podem enviar vídeos próprios ou com autorização expressa; envios ilegais ou não autorizados são removidos.<br>
+      4. Pagamentos via Pix são confirmados automaticamente antes da ativação do VIP.
+    </p>
+  </div>
+</div>
 
-            if (agora - ultimoTempo > intervaloMinimo) {
-                localStorage.setItem('ultimo_anuncio_tempo', agora);
-                window.open(urlAnuncio, '_blank');
-            }
-        }
+<div class="modal" id="modalPriv">
+  <div class="modal-box">
+    <button class="close-x" onclick="fecharModal('modalPriv')">&times;</button>
+    <h3>Privacidade</h3>
+    <p style="font-size:13px;color:#cbd5e1;line-height:1.6;">
+      Armazenamos e-mail, nome de usuário, senha criptografada (hash) e validade do VIP no MongoDB. Cookies de sessão são HttpOnly e o tempo VIP nunca é alterado pelo navegador.
+    </p>
+  </div>
+</div>
 
-        function handlePlayGratis(videoId) {
-            registrarView('gratis', videoId);
-            dispararAnuncioControlado(AD_URL_PLAY);
-        }
-
-        function handlePauseGratis(videoId) {
-            dispararAnuncioControlado(AD_URL_PLAY);
-        }
-
-        function handleVideoClick(videoId) {
-            dispararAnuncioControlado(AD_URL_PLAY);
-        }
-
-        function handleVideoClickVIP(videoId) {
-            dispararAnuncioControlado(AD_URL_PLAY);
-        }
-
-        function handleEndedGratis(videoId) {
-            window.location.href = AD_URL_ENDED;
-        }
-
-        function setupFullscreenListener(videoId) {
-            let videoElement = document.getElementById('vidGratis_' + videoId);
-            if (!videoElement) return;
-
-            let fullScreenTriggered = false;
-
-            videoElement.addEventListener('fullscreenchange', () => {
-                if (document.fullscreenElement && !fullScreenTriggered) {
-                    fullScreenTriggered = true;
-                    window.open(AD_URL_FULLSCREEN, '_blank');
-                }
-            });
-            videoElement.addEventListener('webkitfullscreenchange', () => {
-                if (document.webkitFullscreenElement && !fullScreenTriggered) {
-                    fullScreenTriggered = true;
-                    window.open(AD_URL_FULLSCREEN, '_blank');
-                }
-            });
-        }
-
-        function abrirModalLiberar(vidId, t, tam, dur, pre) {
-            videoIdGlobal = vidId;
-            document.getElementById('modalTituloVid').innerText = t;
-            document.getElementById('modalTamanho').innerText = tam ? tam : 'Não informado';
-            document.getElementById('modalDuracao').innerText = dur ? dur : 'Não informada';
-            document.getElementById('modalPreco').innerText = pre;
-            document.getElementById('areaPixGerado').style.display = 'none';
-            document.getElementById('modalLiberar').style.display = 'flex';
-            if(intervaloChecagem) clearInterval(intervaloChecagem);
-        }
-
-        async function gerarPixModal() {
-            let formData = new FormData();
-            formData.append('video_id', videoIdGlobal);
-            
-            let res = await fetch('/gerar-pix', { method: 'POST', body: formData });
-            let data = await res.json();
-            if(data.sucesso) {
-                pixRealGlobal = data.pix_real;
-                paymentIdGlobal = data.payment_id;
-                document.getElementById('pixCopiaCola').value = data.pix_real;
-                document.getElementById('areaPixGerado').style.display = 'block';
-                
-                intervaloChecagem = setInterval(verificarStatusPagamento, 4000);
-            } else {
-                alert(data.erro || "Erro ao gerar o Pix.");
-            }
-        }
-
-        async function verificarStatusPagamento() {
-            if(!paymentIdGlobal) return;
-            let res = await fetch(`/checar-pagamento/${paymentIdGlobal}`);
-            let data = await res.json();
-            if(data.aprovado) {
-                clearInterval(intervaloChecagem);
-                document.getElementById('statusPagamento').innerHTML = "<i class='fa-solid fa-check-circle' style='color:#25d366'></i> Pagamento aprovado! Liberando apenas este vídeo...";
-                
-                setTimeout(() => {
-                    closeModal('modalLiberar');
-                    location.reload();
-                }, 2000);
-            }
-        }
-
-        function desbloquearVideoGratis(videoId, urlVideo) {
-            dispararAnuncioControlado(AD_URL_PLAY);
-            
-            fetch(`/desbloquear-gratis/${videoId}`, { method: 'POST' })
-            .then(res => res.json())
-            .then(data => {
-                if(data.sucesso) {
-                    let container = document.getElementById('containerGratis_' + videoId);
-                    container.innerHTML = `<video id="vidGratis_${videoId}" src="${urlVideo}" controls controlslist="nodownload" onplay="handlePlayGratis('${videoId}')" onpause="handlePauseGratis('${videoId}')" onclick="handleVideoClick('${videoId}')" onended="handleEndedGratis('${videoId}')" onloadedmetadata="setupFullscreenListener('${videoId}')"></video>`;
-                    mostrarToast("Este vídeo gratuito foi desbloqueado com sucesso!");
-                }
-            });
-        }
-
-        function registrarView(tipo, videoId) {
-            fetch(`/incrementar-view/${tipo}/${videoId}`, { method: 'POST' });
-        }
-
-        function curtirVideo(tipo, videoId) {
-            fetch(`/curtir-video/${tipo}/${videoId}`, { method: 'POST' })
-            .then(async res => {
-                let data = await res.json();
-                if(res.ok && data.sucesso) {
-                    document.getElementById(`like_${tipo}_${videoId}`).innerText = data.likes;
-                    mostrarToast("Vídeo curtido com sucesso!");
-                } else {
-                    alert(data.erro || "Você já curtiu este vídeo.");
-                }
-            });
-        }
-
-        async function enviarVideoCriadorForm(e) {
-            e.preventDefault();
-            const form = document.getElementById('formEnviarCriador');
-            const formData = new FormData(form);
-            
-            let res = await fetch('/enviar-video-criador', { method: 'POST', body: formData });
-            let data = await res.json();
-            if(data.sucesso) {
-                closeModal('modalEnviarVideo');
-                form.reset();
-                mostrarToast("Seu vídeo foi enviado! Será analisado pela nossa equipe, responderemos em breve, fique de olho no seu Gmail.");
-            } else {
-                alert(data.erro || "Erro ao enviar vídeo.");
-            }
-        }
-
-        async function enviarMensagemSuporte(e) {
-            e.preventDefault();
-            const form = document.getElementById('formSuporte');
-            const formData = new FormData(form);
-            
-            let res = await fetch('/enviar-suporte', { method: 'POST', body: formData });
-            let data = await res.json();
-            if(data.sucesso) {
-                closeModal('supportModal');
-                form.reset();
-                mostrarToast("Mensagem enviada com sucesso! Retornaremos em até 1 dia útil.");
-            } else {
-                alert(data.erro || "Erro ao enviar mensagem.");
-            }
-        }
-
-        function copiarPixReal() {
-            navigator.clipboard.writeText(pixRealGlobal);
-            mostrarToast("Código Pix copiado com sucesso!");
-        }
-
-        function atualizarContador(textarea) {
-            const restantes = 50 - textarea.value.length;
-            document.getElementById('charCount').innerText = restantes;
-        }
-
-        function mostrarToast(texto) {
-            const toast = document.getElementById("toast-notificacao");
-            document.getElementById("toast-texto").innerText = texto;
-            toast.className = "show";
-            setTimeout(function(){ toast.className = toast.className.replace("show", ""); }, 5000);
-        }
-
-        function openModal(id) { document.getElementById(id).style.display='flex'; }
-        function closeModal(id) { 
-            document.getElementById(id).style.display='none'; 
-            if(intervaloChecagem) clearInterval(intervaloChecagem);
-        }
-        function closeModalOutside(e,id) { if(e.target===e.currentTarget) closeModal(id); }
-    </script>
+<script>
+let timerPix = null;
+function abrirModal(id){ document.getElementById(id).classList.add('show'); }
+function fecharModal(id){ document.getElementById(id).classList.remove('show'); if(id==='modalPixVip' && timerPix) clearInterval(timerPix); }
+function modoAuth(m){
+  document.getElementById('formCad').style.display = m==='cad' ? 'block' : 'none';
+  document.getElementById('formLogin').style.display = m==='login' ? 'block' : 'none';
+}
+async function responderIdade(ok){
+  const r = await fetch('/idade-18',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({maior_18:ok})});
+  const d = await r.json();
+  if(d.ok){ document.getElementById('ageGate').remove(); document.getElementById('siteShell').classList.remove('blur-gate'); }
+  else { window.location.href = d.redirect; }
+}
+async function enviarAuth(e, rota){
+  e.preventDefault();
+  const r = await fetch(rota,{method:'POST',body:new FormData(e.target)});
+  const d = await r.json();
+  if(d.sucesso) location.reload(); else alert(d.erro || 'Erro');
+}
+async function sairConta(){ await fetch('/auth/sair',{method:'POST'}); location.reload(); }
+async function iniciarAssinatura(planoId){
+  const fd = new FormData(); fd.append('plano_id', planoId);
+  const r = await fetch('/gerar-pix-vip',{method:'POST',body:fd});
+  const d = await r.json();
+  if(r.status===401){ abrirModal('modalAuth'); return alert(d.erro); }
+  if(!d.sucesso) return alert(d.erro || 'Erro ao gerar Pix');
+  document.getElementById('pixResumo').textContent = `${d.plano_nome} — R$ ${d.valor}`;
+  document.getElementById('pixCopia').value = d.pix_code;
+  document.getElementById('pixStatus').textContent = 'Aguardando confirmação automática...';
+  abrirModal('modalPixVip');
+  if(timerPix) clearInterval(timerPix);
+  timerPix = setInterval(async ()=>{
+    const cr = await fetch(`/checar-pagamento-vip/${d.payment_id}`);
+    const cd = await cr.json();
+    if(cd.aprovado){ clearInterval(timerPix); document.getElementById('pixStatus').textContent='VIP ativado! Recarregando...'; setTimeout(()=>location.reload(),1500); }
+  }, 4000);
+}
+async function desbloquearGratis(id, url){
+  await fetch(`/desbloquear-gratis/${id}`,{method:'POST'});
+  document.getElementById('gratisBox_'+id).innerHTML = `<video src="${url}" controls controlslist="nodownload" autoplay></video>`;
+}
+async function curtir(tipo, id, btn){
+  const r = await fetch(`/curtir-video/${tipo}/${id}`,{method:'POST'});
+  const d = await r.json();
+  if(d.sucesso) btn.querySelector('span').textContent = d.likes; else alert(d.erro);
+}
+async function enviarCriador(e){
+  e.preventDefault();
+  const r = await fetch('/enviar-video-criador',{method:'POST',body:new FormData(e.target)});
+  const d = await r.json();
+  alert(d.sucesso ? 'Enviado para análise!' : d.erro);
+  if(d.sucesso){ e.target.reset(); fecharModal('modalCriador'); }
+}
+async function enviarSuporte(e){
+  e.preventDefault();
+  const r = await fetch('/enviar-suporte',{method:'POST',body:new FormData(e.target)});
+  const d = await r.json();
+  alert(d.sucesso ? 'Mensagem enviada!' : d.erro);
+  if(d.sucesso){ e.target.reset(); fecharModal('modalSuporte'); }
+}
+</script>
 </body>
-</html>"""
+</html>
+"""
 
-LOGIN_HTML = """<!DOCTYPE html>
-<html lang="pt-BR">
-<head>
-    <meta charset="UTF-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>Login Admin</title>
-    <style>
-        body{background:#0d0d0d;color:#fff;font-family:'Segoe UI', Tahoma, sans-serif;display:flex;justify-content:center;align-items:center;height:100vh;margin:0;}
-        form{background:#161b22;padding:40px;border-radius:16px;border:1px solid #30363d;width:100%;max-width:400px;text-align:center;box-shadow: 0 10px 30px rgba(0,0,0,0.8);}
-        h2{font-size:22px;color:#25d366;margin-bottom:20px;}
-        input{width:100%;padding:14px;margin:15px 0;background:#0d1117;border:1px solid #30363d;color:#fff;border-radius:10px;font-size:16px;}
-        button{width:100%;padding:14px;background:#25d366;border:none;font-weight:bold;border-radius:10px;cursor:pointer;font-size:16px;color:#000;transition:opacity 0.2s;}
-        button:hover{opacity:0.9;}
-        .erro{color:#ff4500;font-size:14px;margin-bottom:15px;background:rgba(255,69,0,0.1);padding:10px;border-radius:8px;}
-    </style>
-</head>
+LOGIN_HTML = """<!DOCTYPE html><html lang="pt-BR"><head><meta charset="UTF-8"><title>Admin Login</title></head>
+<body style="background:#0b0d10;color:#fff;display:flex;align-items:center;justify-content:center;height:100vh;font-family:sans-serif;">
+<form method="post" style="background:#131820;padding:30px;border-radius:14px;width:320px;">
+  <h2 style="color:#25d366;margin-bottom:14px;">Admin</h2>
+  {% if erro %}<p style="color:#f87171;margin-bottom:10px;">{{ erro }}</p>{% endif %}
+  <input type="password" name="senha" placeholder="Senha" required style="width:100%;padding:10px;margin-bottom:12px;border-radius:8px;border:1px solid #333;background:#0b0d10;color:#fff;">
+  <button style="width:100%;padding:10px;background:#25d366;border:none;border-radius:8px;font-weight:700;">Entrar</button>
+</form></body></html>"""
+
+DASHBOARD_HTML = """<!DOCTYPE html><html lang="pt-BR"><head><meta charset="UTF-8"><title>Painel Admin</title>
+<style>body{background:#0b0d10;color:#fff;font-family:sans-serif;max-width:1100px;margin:auto;padding:24px;}table{width:100%;border-collapse:collapse;background:#131820;margin-bottom:24px;}th,td{padding:10px;border-bottom:1px solid #252e3d;text-align:left;font-size:14px;}a{color:#25d366;}</style></head>
 <body>
-    <form method="POST">
-        <h2>Painel Admin</h2>
-        {% if erro %}<div class="erro">{{ erro }}</div>{% endif %}
-        <input type="password" name="senha" placeholder="Senha do Administrador" required>
-        <button type="submit">Entrar no Painel</button>
-    </form>
+  <h1>Painel Admin</h1>
+  <p style="margin:12px 0;"><a href="/admin/adicionar">+ Adicionar Vídeo</a> | <a href="/admin/logout" style="color:#f87171;">Sair</a></p>
+  <h2>VIPs Ativos (Validados no Servidor)</h2>
+  <table><tr><th>Usuário</th><th>E-mail</th><th>Plano</th><th>Expira</th><th>Ação</th></tr>
+  {% for u in usuarios_vip %}<tr><td>@{{ u.username }}</td><td>{{ u.email }}</td><td>{{ u.vip_plano }}</td><td>{{ u.exp_fmt }}</td><td><a href="/admin/revogar-vip/{{ u.id }}" style="color:#f87171;">Revogar</a></td></tr>{% endfor %}</table>
+  <h2>Assinaturas Aprovadas</h2>
+  <table><tr><th>ID</th><th>Usuário</th><th>Plano</th><th>Valor</th></tr>
+  {% for a in assinaturas %}<tr><td>{{ a.payment_id }}</td><td>@{{ a.username }}</td><td>{{ a.plano_nome }}</td><td>R$ {{ a.valor }}</td></tr>{% endfor %}</table>
+  <h2>Envios de Criadores</h2>
+  <table><tr><th>Nome</th><th>Título</th><th>Link</th><th>Preço Final</th></tr>
+  {% for e in envios %}<tr><td>{{ e.nome }}</td><td>{{ e.titulo }}</td><td><a href="{{ e.url_video }}" target="_blank">Abrir</a></td><td>R$ {{ e.preco_final }}</td></tr>{% endfor %}</table>
+  <h2>Vídeos VIP</h2>
+  <table><tr><th>Título</th><th>Ação</th></tr>
+  {% for v in videos_vip %}<tr><td>{{ v.titulo }}</td><td><a href="/admin/excluir/vip/{{ v.id }}" style="color:#f87171;">Excluir</a></td></tr>{% endfor %}</table>
+  <h2>Vídeos Grátis</h2>
+  <table><tr><th>Título</th><th>Ação</th></tr>
+  {% for v in videos_gratis %}<tr><td>{{ v.titulo }}</td><td><a href="/admin/excluir/gratis/{{ v.id }}" style="color:#f87171;">Excluir</a></td></tr>{% endfor %}</table>
 </body></html>"""
 
-DASHBOARD_HTML = """<!DOCTYPE html>
-<html lang="pt-BR">
-<head>
-    <meta charset="UTF-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>Dashboard Admin</title>
-    <style>
-        * {box-sizing: border-box; margin: 0; padding: 0;}
-        body{background:#0d0d0d;color:#fff;font-family:'Segoe UI', Tahoma, sans-serif;padding:30px 20px;max-width:1200px;margin:auto;}
-        h1{font-size:28px;color:#fff;margin-bottom:10px;}
-        h2{color:#25d366;margin-top:40px;font-size:20px;border-bottom:2px solid #21262d;padding-bottom:10px;margin-bottom:15px;}
-        .topo-acoes {display:flex; justify-content:space-between; align-items:center; margin-top:20px; margin-bottom:30px; flex-wrap:wrap; gap:15px;}
-        a.btn{background:#25d366;color:#000;padding:12px 20px;text-decoration:none;border-radius:10px;font-weight:bold;font-size:15px;display:inline-block;box-shadow:0 4px 12px rgba(37,211,102,0.3);}
-        a.btn:hover{background:#1ebe57;}
-        a.btn-sair{color:#ff4500;background:#161b22;border:1px solid #30363d;padding:12px 20px;text-decoration:none;border-radius:10px;font-size:15px;font-weight:bold;}
-        
-        .table-container {width: 100%; overflow-x: auto; background:#161b22; border-radius:12px; border:1px solid #30363d; box-shadow: 0 8px 24px rgba(0,0,0,0.5);}
-        table{width:100%;border-collapse:collapse;text-align:left;}
-        th,td{padding:16px 18px;border-bottom:1px solid #30363d;font-size:15px;}
-        th{background:#21262d;color:#f0f6fc;font-weight:600;}
-        tr:last-child td{border-bottom:none;}
-        tr:hover {background: rgba(255,255,255,0.02);}
-        
-        a.btn-del{background:#da3633;color:#fff;padding:8px 14px;text-decoration:none;border-radius:8px;font-size:14px;font-weight:600;display:inline-block;}
-        a.btn-edit{background:#229ED9;color:#fff;padding:8px 14px;text-decoration:none;border-radius:8px;font-size:14px;font-weight:600;margin-right:8px;display:inline-block;}
-        .vazio-texto {text-align:center; color:#888; padding:25px; font-size:15px;}
-    </style>
-</head>
-<body>
-    <h1>Painel Administrativo</h1>
-    <div class="topo-acoes">
-        <a href="/admin/adicionar" class="btn">➕ Adicionar Novo Vídeo</a>
-        <a href="/admin/logout" class="btn-sair">Sair do Painel</a>
-    </div>
+ADICIONAR_HTML = """<!DOCTYPE html><html lang="pt-BR"><head><meta charset="UTF-8"><title>Adicionar Vídeo</title></head>
+<body style="background:#0b0d10;color:#fff;font-family:sans-serif;display:flex;justify-content:center;padding:40px;">
+<form method="post" style="background:#131820;padding:28px;border-radius:14px;width:420px;">
+  <h2 style="color:#25d366;margin-bottom:14px;">Novo Vídeo</h2>
+  {% if erro %}<p style="color:#f87171;">{{ erro }}</p>{% endif %}
+  <select name="tipo_video" style="width:100%;padding:10px;margin-bottom:10px;"><option value="vip">VIP</option><option value="gratis">Grátis</option></select>
+  <input name="titulo" placeholder="Título" required style="width:100%;padding:10px;margin-bottom:10px;">
+  <input name="url_video" placeholder="URL direta .mp4" required style="width:100%;padding:10px;margin-bottom:10px;">
+  <input name="thumbnail_link" placeholder="URL da capa (opcional)" style="width:100%;padding:10px;margin-bottom:10px;">
+  <input name="duracao" placeholder="Duração (ex: 04:20)" style="width:100%;padding:10px;margin-bottom:10px;">
+  <input name="tamanho" placeholder="Tamanho (ex: 80 MB)" style="width:100%;padding:10px;margin-bottom:10px;">
+  <button style="width:100%;padding:12px;background:#25d366;border:none;border-radius:8px;font-weight:700;">Salvar</button>
+</form></body></html>"""
 
-    <h2>💰 Histórico de Vendas / Pagamentos Aprovados (Pix)</h2>
-    <div class="table-container">
-        <table>
-            <tr><th>ID do Pagamento</th><th>Título do Vídeo Comprado</th><th>Token do Usuário</th><th>Data e Hora</th></tr>
-            {% for p in pagamentos_aprovados %}
-            <tr>
-                <td>{{ p.payment_id }}</td>
-                <td style="color:#25d366; font-weight:bold;">{{ p.titulo_video if p.titulo_video else 'Vídeo VIP' }}</td>
-                <td style="font-size:13px; color:#8b949e;">{{ p.user_token }}</td>
-                <td>{{ p.criado_em.strftime('%d/%m/%Y %H:%M') }}</td>
-            </tr>
-            {% else %}
-            <tr><td colspan="4" class="vazio-texto">Nenhum pagamento aprovado no momento.</td></tr>
-            {% endfor %}
-        </table>
-    </div>
-
-    <h2>🚀 Envios de Vídeos Feitos por Criadores</h2>
-    <div class="table-container">
-        <table>
-            <tr><th>Nome</th><th>Gmail</th><th>Pix</th><th>Título</th><th>Preço Final</th><th>Link Direto</th><th>Data</th></tr>
-            {% for e in envios %}
-            <tr>
-                <td>{{ e.nome }}</td>
-                <td>{{ e.gmail }}</td>
-                <td>{{ e.chave_pix }}</td>
-                <td>{{ e.titulo }}</td>
-                <td style="color:#25d366; font-weight:bold;">R$ {{ "%.2f"|format(e.preco_final) }}</td>
-                <td><a href="{{ e.url_video }}" target="_blank" style="color:#229ED9; font-weight:600;">Abrir Link</a></td>
-                <td>{{ e.criado_em.strftime('%d/%m/%Y %H:%M') }}</td>
-            </tr>
-            {% else %}
-            <tr><td colspan="7" class="vazio-texto">Nenhum vídeo enviado por criadores.</td></tr>
-            {% endfor %}
-        </table>
-    </div>
-
-    <h2>👑 Gerenciar Vídeos VIP (Pagos)</h2>
-    <div class="table-container">
-        <table>
-            <tr><th>Título</th><th>Preço</th><th>Views</th><th>Likes</th><th>Duração</th><th>Ações</th></tr>
-            {% for v in videos %}
-            <tr>
-                <td style="font-weight:600;">{{ v.titulo }}</td>
-                <td style="color:#25d366; font-weight:bold;">R$ {{ v.preco }}</td>
-                <td>{{ v.views }}</td>
-                <td>{{ v.likes }}</td>
-                <td>{{ v.duracao if v.duracao else 'N/A' }}</td>
-                <td>
-                    <a href="/admin/editar/vip/{{ v.id }}" class="btn-edit">Editar</a>
-                    <a href="/admin/excluir/vip/{{ v.id }}" class="btn-del">Excluir</a>
-                </td>
-            </tr>
-            {% else %}
-            <tr><td colspan="6" class="vazio-texto">Nenhum vídeo VIP cadastrado.</td></tr>
-            {% endfor %}
-        </table>
-    </div>
-
-    <h2>🎁 Gerenciar Vídeos Gratuitos</h2>
-    <div class="table-container">
-        <table>
-            <tr><th>Título</th><th>Views</th><th>Likes</th><th>Duração</th><th>Ações</th></tr>
-            {% for v in videos_gratis %}
-            <tr>
-                <td style="font-weight:600;">{{ v.titulo }}</td>
-                <td>{{ v.views }}</td>
-                <td>{{ v.likes }}</td>
-                <td>{{ v.duracao if v.duracao else 'N/A' }}</td>
-                <td>
-                    <a href="/admin/editar/gratis/{{ v.id }}" class="btn-edit">Editar</a>
-                    <a href="/admin/excluir/gratis/{{ v.id }}" class="btn-del">Excluir</a>
-                </td>
-            </tr>
-            {% else %}
-            <tr><td colspan="5" class="vazio-texto">Nenhum vídeo gratuito cadastrado.</td></tr>
-            {% endfor %}
-        </table>
-    </div>
-
-    <h2>🎧 Mensagens de Suporte Recebidas</h2>
-    <div class="table-container">
-        <table>
-            <tr><th>Nome</th><th>Gmail</th><th>Mensagem</th><th>Data</th><th>Ação</th></tr>
-            {% for m in mensagens %}
-            <tr>
-                <td>{{ m.nome }}</td>
-                <td>{{ m.gmail }}</td>
-                <td>{{ m.mensagem }}</td>
-                <td>{{ m.criado_em.strftime('%d/%m/%Y %H:%M') }}</td>
-                <td><a href="/admin/excluir-suporte/{{ m.id }}" class="btn-del">Apagar</a></td>
-            </tr>
-            {% else %}
-            <tr><td colspan="5" class="vazio-texto">Nenhuma mensagem de suporte.</td></tr>
-            {% endfor %}
-        </table>
-    </div>
-</body></html>"""
-
-ADICIONAR_HTML = """<!DOCTYPE html>
-<html lang="pt-BR">
-<head>
-    <meta charset="UTF-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>Adicionar Vídeo</title>
-    <style>
-        body{background:#0d0d0d;color:#fff;font-family:'Segoe UI', Tahoma, sans-serif;display:flex;justify-content:center;align-items:center;min-height:100vh;margin:0;padding:25px;}
-        form{background:#161b22;padding:40px;border-radius:16px;border:1px solid #30363d;width:100%;max-width:500px;box-shadow: 0 10px 30px rgba(0,0,0,0.8);}
-        h2{color:#25d366;margin-bottom:20px;font-size:22px;}
-        input, select, label {display:block;width:100%;text-align:left;}
-        label{font-size:15px;color:#8b949e;margin-top:16px;font-weight:600;}
-        input[type="text"], input[type="number"], select{padding:14px;margin-top:8px;background:#0d1117;border:1px solid #30363d;color:#fff;border-radius:10px;font-size:15px;}
-        input[type="file"]{margin-top:8px;color:#8b949e;font-size:14px;}
-        button{width:100%;padding:16px;background:#25d366;border:none;font-weight:bold;border-radius:10px;cursor:pointer;margin-top:30px;font-size:16px;color:#000;transition:opacity 0.2s;}
-        button:hover{opacity:0.9;}
-        .erro{color:#ff4500;font-size:14px;margin-bottom:15px;background:rgba(255,69,0,0.1);padding:10px;border-radius:8px;text-align:center;}
-    </style>
-</head>
-<body>
-    <form method="POST" enctype="multipart/form-data">
-        <h2>Cadastrar Novo Vídeo</h2>
-        {% if erro %}<div class="erro">{{ erro }}</div>{% endif %}
-        
-        <label>Tipo de Vídeo:</label>
-        <select name="tipo_video">
-            <option value="vip">Vídeo VIP (Pago)</option>
-            <option value="gratis">Vídeo Gratuito (Desbloqueio com Anúncio)</option>
-        </select>
-
-        <label>Título do Vídeo:</label>
-        <input type="text" name="titulo" required>
-        
-        <label>Link Direto do Vídeo (Catbox.moe):</label>
-        <input type="text" name="url_video" placeholder="https://files.catbox.moe/xxxxxx.mp4" required>
-
-        <label>Duração Real (Opcional - Ex: 05:40):</label>
-        <input type="text" name="duracao" placeholder="Ex: 05:40">
-
-        <label>Tamanho Real do Arquivo (Opcional - Ex: 120 MB):</label>
-        <input type="text" name="tamanho" placeholder="Ex: 120 MB">
-        
-        <label>Enviar Vídeo para Extrair Capa Automática (Opcional):</label>
-        <input type="file" name="video_file" accept="video/*">
-        
-        <label>OU Enviar Imagem da Capa:</label>
-        <input type="file" name="thumbnail_file" accept="image/*">
-        
-        <label>OU Cole o Link Direto da Capa/Thumbnail:</label>
-        <input type="text" name="thumbnail_link" placeholder="https://exemplo.com/foto.jpg">
-        
-        <label>Preço em R$ (Apenas para Vídeo VIP):</label>
-        <input type="text" name="preco" value="10.00" required>
-        
-        <button type="submit">Salvar Vídeo</button>
-    </form>
-</body></html>"""
-
-EDITAR_HTML = """<!DOCTYPE html>
-<html lang="pt-BR">
-<head>
-    <meta charset="UTF-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>Editar Vídeo</title>
-    <style>
-        body{background:#0d0d0d;color:#fff;font-family:'Segoe UI', Tahoma, sans-serif;display:flex;justify-content:center;align-items:center;min-height:100vh;margin:0;padding:25px;}
-        form{background:#161b22;padding:40px;border-radius:16px;border:1px solid #30363d;width:100%;max-width:500px;box-shadow: 0 10px 30px rgba(0,0,0,0.8);}
-        h2{color:#25d366;margin-bottom:20px;font-size:22px;}
-        input, label {display:block;width:100%;text-align:left;}
-        label{font-size:15px;color:#8b949e;margin-top:16px;font-weight:600;}
-        input[type="text"], input[type="number"]{padding:14px;margin-top:8px;background:#0d1117;border:1px solid #30363d;color:#fff;border-radius:10px;font-size:15px;}
-        button{width:100%;padding:16px;background:#25d366;border:none;font-weight:bold;border-radius:10px;cursor:pointer;margin-top:30px;font-size:16px;color:#000;transition:opacity 0.2s;}
-        button:hover{opacity:0.9;}
-    </style>
-</head>
-<body>
-    <form method="POST">
-        <h2>Editar Vídeo</h2>
-        
-        <label>Título do Vídeo:</label>
-        <input type="text" name="titulo" value="{{ video.titulo }}" required>
-        
-        <label>Link Direto do Vídeo (Catbox.moe):</label>
-        <input type="text" name="url_video" value="{{ video.url_video }}" required>
-
-        <label>Duração:</label>
-        <input type="text" name="duracao" value="{{ video.duracao }}">
-
-        <label>Tamanho:</label>
-        <input type="text" name="tamanho" value="{{ video.tamanho }}">
-
-        <label>Preço (R$):</label>
-        <input type="text" name="preco" value="{{ video.preco }}">
-
-        <label>Número de Visualizações (Views):</label>
-        <input type="number" name="views" value="{{ video.views }}" required>
-
-        <label>Número de Curtidas (Likes):</label>
-        <input type="number" name="likes" value="{{ video.likes }}" required>
-
-        <label>Link da Capa (Thumbnail):</label>
-        <input type="text" name="thumbnail_link" value="{{ video.thumbnail }}">
-        
-        <button type="submit">Salvar Alterações</button>
-    </form>
-</body></html>"""
-
-if __name__ == '__main__':
-    app.run(host='0.0.0.0', port=int(os.getenv('PORT', 10001)))
+if __name__ == "__main__":
+    app.run(host="0.0.0.0", port=int(os.getenv("PORT", 10001)))
