@@ -251,6 +251,8 @@ def incrementar_view(tipo, video_id):
 
 @app.route("/iniciar-anuncio-gratis/<video_id>", methods=["POST"])
 def iniciar_anuncio_gratis(video_id):
+    if not videos_gratis_collection.find_one({"id": video_id}, {"_id": 1}):
+        return jsonify({"sucesso": False, "erro": "Vídeo gratuito não encontrado."}), 404
     pendentes = session.get("anuncios_pendentes", {})
     pendentes[video_id] = agora_utc().timestamp()
     session["anuncios_pendentes"] = pendentes
@@ -260,6 +262,10 @@ def iniciar_anuncio_gratis(video_id):
 
 @app.route("/confirmar-retorno-gratis/<video_id>", methods=["POST"])
 def confirmar_retorno_gratis(video_id):
+    doc = videos_gratis_collection.find_one({"id": video_id}, {"url_video": 1, "_id": 0})
+    if not doc:
+        return jsonify({"sucesso": False, "erro": "Vídeo gratuito não encontrado."}), 404
+
     pendentes = session.get("anuncios_pendentes", {})
     inicio = pendentes.get(video_id)
     if not inicio:
@@ -275,7 +281,7 @@ def confirmar_retorno_gratis(video_id):
     pendentes.pop(video_id, None)
     session["anuncios_pendentes"] = pendentes
     session.modified = True
-    return jsonify({"sucesso": True})
+    return jsonify({"sucesso": True, "url_video": doc.get("url_video", "")})
 
 
 @app.route("/gerar-pix-vip", methods=["POST"])
@@ -572,7 +578,6 @@ HTML_SITE = """<!DOCTYPE html>
     .lock-inner { position: relative; z-index: 2; text-align: center; padding: 16px; }
     .video-foot { padding: 10px 14px; display: flex; justify-content: space-between; color: #9ca3af; font-size: 13px; border-top: 1px solid #202938; }
     .like-btn { background: none; border: none; color: #f3f4f6; cursor: pointer; font-weight: 700; }
-    .ad-box { background: #0f141c; border: 1px solid #1e2736; border-radius: 14px; padding: 12px; margin: 18px 0; display: flex; justify-content: center; align-items: center; min-height: 70px; overflow: hidden; }
     .plan-option { width: 100%; text-align: left; background: #0c1016; border: 1px solid #263244; border-radius: 14px; padding: 14px; color: #fff; cursor: pointer; margin-bottom: 10px; display: flex; justify-content: space-between; align-items: center; }
     .plan-option:hover { border-color: #25d366; }
     .plan-option small { display: block; color: #9ca3af; font-size: 12px; margin-top: 3px; }
@@ -636,19 +641,7 @@ HTML_SITE = """<!DOCTYPE html>
   </header>
 
   <main>
-    <div class="ad-box">
-      <script>
-        atOptions = {
-          'key' : 'e64f39c609130dc8030efa1e7737a3bd',
-          'format' : 'iframe',
-          'height' : 50,
-          'width' : 320,
-          'params' : {}
-        };
-      </script>
-      <script data-cfasync="false" src="https://bicea.org/22/e64f39c609130dc8030efa1e7737a3bd"></script>
-    </div>
-
+    <!-- 1) VÍDEOS GRÁTIS NO TOPO (Smart Link apenas no botão / fim / fullscreen) -->
     <div class="section-title"><i class="fa-solid fa-gift" style="color:#25d366;"></i> Vídeos Gratuitos (Anúncio Obrigatório)</div>
     {% for v in videos_gratis %}
     <article class="video-card">
@@ -678,11 +671,7 @@ HTML_SITE = """<!DOCTYPE html>
       <p style="color:#9ca3af;margin-bottom:16px;">Nenhum vídeo gratuito cadastrado ainda.</p>
     {% endfor %}
 
-    <div class="ad-box">
-      <script async fetchpriority="high" data-cfasync="false" src="https://bicea.org/21/1fd37c2a1d9d1e19537dc1d7d97cdc9b"></script>
-      <div id="container-1fd37c2a1d9d1e19537dc1d7d97cdc9b"></div>
-    </div>
-
+    <!-- CTA ÚNICO VIP -->
     <section class="hero-vip">
       <div>
         <h2>Quer ver tudo sem anúncio?</h2>
@@ -691,19 +680,7 @@ HTML_SITE = """<!DOCTYPE html>
       <button class="btn btn-green" onclick="abrirModal('modalPlanos')"><i class="fa-solid fa-crown"></i> Assinar VIP por R$ 5</button>
     </section>
 
-    <div class="ad-box">
-      <script>
-        atOptions = {
-          'key' : '3e1fe799cb19b129dba9470a4e2f2556',
-          'format' : 'iframe',
-          'height' : 250,
-          'width' : 300,
-          'params' : {}
-        };
-      </script>
-      <script data-cfasync="false" src="https://bicea.org/22/3e1fe799cb19b129dba9470a4e2f2556"></script>
-    </div>
-
+    <!-- 2) VÍDEOS PAGOS (VIP) NO FINAL (sem Smart Link) -->
     <div class="section-title"><i class="fa-solid fa-crown" style="color:#25d366;"></i> Vídeos Exclusivos VIP</div>
     {% for v in videos_vip %}
     <article class="video-card">
@@ -732,10 +709,6 @@ HTML_SITE = """<!DOCTYPE html>
     {% else %}
       <p style="color:#9ca3af;">Nenhum vídeo VIP cadastrado ainda.</p>
     {% endfor %}
-
-    <div class="ad-box">
-      <script data-cfasync="false" src="https://afders.org/1/b97f0402af5fa803ef8d137e4050caf4"></script>
-    </div>
   </main>
 
   <footer>
@@ -746,6 +719,7 @@ HTML_SITE = """<!DOCTYPE html>
   </footer>
 </div>
 
+<!-- MODAL PLANOS -->
 <div class="modal" id="modalPlanos">
   <div class="modal-box">
     <button class="close-x" onclick="fecharModal('modalPlanos')">&times;</button>
@@ -769,6 +743,7 @@ HTML_SITE = """<!DOCTYPE html>
   </div>
 </div>
 
+<!-- MODAL PIX VIP -->
 <div class="modal" id="modalPixVip">
   <div class="modal-box">
     <button class="close-x" onclick="fecharModal('modalPixVip')">&times;</button>
@@ -776,10 +751,11 @@ HTML_SITE = """<!DOCTYPE html>
     <p id="pixResumo" style="font-size:14px;margin-bottom:10px;"></p>
     <textarea id="pixCopia" readonly style="width:100%;height:84px;background:#0a0e14;color:#25d366;border:1px solid #2a3648;border-radius:10px;padding:8px;font-size:12px;"></textarea>
     <button class="btn btn-green" style="width:100%;justify-content:center;margin-top:10px;" onclick="copiarPix()">Copiar código Pix</button>
-    <p id="pixStatus" style="margin-top:12px;font-size:13px;color:#4ade80;"><i class="fa-solid fa-spinner fa-spin"></i> Escutando seu pagamento...</p>
+    <p id="pixStatus" style="margin-top:12px;font-size:13px;color:#4ade80;"><i class="fa-solid fa-spinner fa-spin"></i> Aguardando seu pagamento...</p>
   </div>
 </div>
 
+<!-- MODAL CONTA -->
 <div class="modal" id="modalAuth">
   <div class="modal-box">
     <button class="close-x" onclick="fecharModal('modalAuth')">&times;</button>
@@ -802,6 +778,7 @@ HTML_SITE = """<!DOCTYPE html>
   </div>
 </div>
 
+<!-- MODAL CRIADOR -->
 <div class="modal" id="modalCriador">
   <div class="modal-box">
     <button class="close-x" onclick="fecharModal('modalCriador')">&times;</button>
@@ -821,6 +798,7 @@ HTML_SITE = """<!DOCTYPE html>
   </div>
 </div>
 
+<!-- MODAL SUPORTE -->
 <div class="modal" id="modalSuporte">
   <div class="modal-box">
     <button class="close-x" onclick="fecharModal('modalSuporte')">&times;</button>
@@ -834,6 +812,7 @@ HTML_SITE = """<!DOCTYPE html>
   </div>
 </div>
 
+<!-- TERMOS E PRIVACIDADE -->
 <div class="modal" id="modalTermos">
   <div class="modal-box">
     <button class="close-x" onclick="fecharModal('modalTermos')">&times;</button>
@@ -931,7 +910,13 @@ async function sairConta() {
 
 async function iniciarDesbloqueioGratis(videoId, urlVideo) {
   videoPendente = { id: videoId, url: urlVideo, saiuParaAnuncio: false };
-  await fetch(`/iniciar-anuncio-gratis/${videoId}`, { method: "POST" });
+  const r = await fetch(`/iniciar-anuncio-gratis/${videoId}`, { method: "POST" });
+  const d = await r.json();
+  if (!d.sucesso) {
+    videoPendente = null;
+    notify(d.erro || "Não foi possível iniciar o desbloqueio.", true);
+    return;
+  }
   notify("Abrindo anúncio obrigatório...");
   const win = window.open(AD_UNLOCK, "_blank", "noopener,noreferrer");
   if (win) {
@@ -949,9 +934,10 @@ async function finalizarDesbloqueioGratis() {
   const r = await fetch(`/confirmar-retorno-gratis/${atual.id}`, { method: "POST" });
   const d = await r.json();
   if (d.sucesso) {
+    const src = d.url_video || atual.url;
     const box = document.getElementById("gratisBox_" + atual.id);
     if (box) {
-      box.innerHTML = `<video src="${atual.url}" controls controlslist="nodownload" preload="metadata" playsinline autoplay onplay="registrarViewGratis('${atual.id}')" onended="aoTerminarGratis()" onloadedmetadata="ligarTelaCheiaGratis(this)"></video>`;
+      box.innerHTML = `<video src="${src}" controls controlslist="nodownload" preload="metadata" playsinline autoplay onplay="registrarViewGratis('${atual.id}')" onended="aoTerminarGratis()" onloadedmetadata="ligarTelaCheiaGratis(this)"></video>`;
     }
     notify("Anúncio concluído! Vídeo gratuito liberado.");
   } else {
@@ -1014,7 +1000,7 @@ async function prepararPlano(planoId) {
   fecharModal("modalPlanos");
   document.getElementById("pixResumo").textContent = `${d.plano_nome} — R$ ${d.valor}`;
   document.getElementById("pixCopia").value = d.pix_code;
-  document.getElementById("pixStatus").innerHTML = '<i class="fa-solid fa-spinner fa-spin"></i> Escutando seu pagamento...';
+  document.getElementById("pixStatus").innerHTML = '<i class="fa-solid fa-spinner fa-spin"></i> Aguardando seu pagamento...';
   abrirModal("modalPixVip");
 
   if (timerPix) clearInterval(timerPix);
