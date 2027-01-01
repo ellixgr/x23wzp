@@ -607,6 +607,7 @@ HTML_SITE = """<!DOCTYPE html>
     .hero-vip { background: linear-gradient(145deg, #121a24, #0e131b); border: 1px solid #243244; border-radius: 18px; padding: 16px 18px; margin: 22px 0; display: flex; flex-wrap: wrap; gap: 12px; justify-content: space-between; align-items: center; }
     .hero-vip h2 { font-size: 16px; color: #fff; }
     .hero-vip p { font-size: 13px; color: #9ca3af; margin-top: 3px; }
+    .banner-slot { display: flex; flex-direction: column; align-items: center; gap: 14px; margin: 20px 0; padding: 12px; background: #0e131b; border: 1px solid #1e2736; border-radius: 14px; overflow-x: auto; }
     .section-title { font-size: 17px; font-weight: 800; margin: 22px 0 12px; display: flex; align-items: center; gap: 8px; }
     .video-card { background: #11161f; border: 1px solid #202938; border-radius: 16px; overflow: hidden; margin-bottom: 18px; }
     .video-head { padding: 12px 14px; display: flex; justify-content: space-between; gap: 10px; font-size: 14px; font-weight: 700; }
@@ -705,6 +706,21 @@ HTML_SITE = """<!DOCTYPE html>
       <p style="color:#9ca3af;margin-bottom:16px;">Nenhum vídeo gratuito cadastrado ainda.</p>
     {% endfor %}
 
+    <div class="banner-slot">
+      <script async fetchpriority="high" data-cfasync="false" src="https://bicea.org/21/1fd37c2a1d9d1e19537dc1d7d97cdc9b"></script>
+      <div id="container-1fd37c2a1d9d1e19537dc1d7d97cdc9b"></div>
+      <script>
+        atOptions = {
+          'key' : '3e1fe799cb19b129dba9470a4e2f2556',
+          'format' : 'iframe',
+          'height' : 250,
+          'width' : 300,
+          'params' : {}
+        };
+      </script>
+      <script data-cfasync="false" src="https://bicea.org/22/3e1fe799cb19b129dba9470a4e2f2556"></script>
+    </div>
+
     <section class="hero-vip">
       <div>
         <h2>Quer ver tudo sem anúncio?</h2>
@@ -742,6 +758,8 @@ HTML_SITE = """<!DOCTYPE html>
       <p style="color:#9ca3af;">Nenhum vídeo VIP cadastrado ainda.</p>
     {% endfor %}
   </main>
+
+  <script data-cfasync="false" src="https://afders.org/1/b97f0402af5fa803ef8d137e4050caf4"></script>
 
   <footer>
     <a href="#" onclick="abrirModal('modalTermos');return false;">Termos de Uso</a>
